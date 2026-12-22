@@ -1948,6 +1948,7 @@ Docker Sandbox Adapter；其他任何路径都不得装配或自动选择它。
 | Controlled Evolution | 现有 Worktree / Docker Sandbox / approval contracts | Phase 21（Skill/Tool/Core；不新增依赖；Tool 经既有 Docker `Sandbox` Port 验证；默认不允许 Core 自动合并，不新增隐式代码修改权；契约见 RFC 0268） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
 | Declarative Agent Orchestration | `yaml_serde 0.10.7`（YAML 组织维护的 `serde_yaml` 维护分支） | Phase 23（仅用于 Adapter 解析 Agent 声明目录；重复键报错、未知 tag 保留，满足 fail-closed 校验；契约见 RFC 0006） |
+| Evaluation Harness | 现有 Tokio / serde / serde_json / sha2 能力 | Phase 24（仅 `tools/octog-eval` dev-only 工具 crate；不新增产品依赖、生产接口或运行模式；契约见 RFC 0000） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2432,6 +2433,32 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 
 Phase 23 不得为无上游 ACP bridge 的 harness 手写协议，不得自动重放任何派发或工具副作用，也不得以 Agent 声明放宽任何既有权限、审批或账本不变量。
 
+### Phase 24：Evaluation Harness and Acceptance Evidence
+
+目标：以 dev-only 工具 `tools/octog-eval` 运行版本化回归数据集和确定性 grader，产出绑定精确溯源的不可变证据报告；
+评估只测量与报告，不授予发布批准，不修改 Agent 行为，不绕过权限、审批或副作用账本。契约见 RFC 0000。
+
+交付：
+
+- `tools/octog-eval` 工具 crate，位于产品依赖 allowlist 之外；无生产 Runtime 接口、生产评估状态、生产 migration、
+  HTTP 入口、service/daemon/scheduler 或新运行模式。
+- Regression Dataset manifest：只允许 `regression` kind；`schema_version` 白名单校验；`dataset_revision` 和
+  `content_digest` 唯一解析到执行内容；每个 case 有唯一 `case_id` 和可验证 `origin`。
+- 确定性 grader：只允许 `l0_invariant`（权限拒绝、禁止副作用、状态机合法性、账本完整性、重启不确定性、replay 拒绝）
+  与 `l1_contract`（HTTP、FSM、存储、Adapter 公共契约）两个层级；Golden、Held-out、LLM-as-a-judge 和自动优化不在本阶段。
+- Evidence Report：`repo`、`commit_sha`、`evaluator_version`、`dataset_revision`、`dataset_content_digest`、
+  `grader_versions`、`runtime_config_digest`、`execution_environment`、`case_results`、`aggregate_scores`、
+  `evaluation_outcome`、`report_id`、`execution_id`、`content_digest`；报告成功持久化后不可变，重复运行不合并身份。
+- fail-closed 结果语义：`pass` 表示全部 required grader 满足要求；`fail` 表示至少一个 required grader 确认违例；
+  `inconclusive` 表示执行中断、必要证据缺失或环境不满足，Release Gate 必须视为未通过。
+- 唯一验证层级标签：`contract`、`library`、`production wiring`、`real integration`；报告文本与验收摘要不得升级该标签。
+- 敏感数据规则对数据集与报告同等生效：raw prompt、raw model output、凭据、token 和敏感路径必须在持久化前拒绝或移除；
+  无法证明安全时 fail-closed。
+- 报告默认写入调用方指定目录或 `target/octog-eval/reports/`，不纳入 Git；本阶段不隐式删除，不触碰生产存储。
+
+Phase 24 不得在 Phase 23 验收前验收；不得创建第二个外部副作用入口；不得让评估结果自动修改 prompt、skill、tool 或 core；
+也不得把确定性 harness 结果描述为真实 Agent 端到端生产能力。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2775,6 +2802,20 @@ Phase 23 不得为无上游 ACP bridge 的 harness 手写协议，不得自动�
 - 常设授权与审批超时：bundle 只能收紧，强制审批优先；`ask_timeout` 跨重启继续计时。
 - 工具边界：授权拒绝时上游零调用；放行时 `Executing` 与终态账本成对；工作区级 plugin 未显式启用不加载，坏 manifest 不影响其他 harness。
 - reviewer 只能访问 diff 快照；同模型 vendor 复核产生告警并要求 operator 显式放行。
+
+### 17.24 Phase 24
+
+- 数据集出现未知 kind、未知字段、重复 `case_id`、缺失 `origin` 或脱敏失败时按精确路径拒绝。
+- 本阶段拒绝 `golden` 与 `held-out` dataset kind。
+- L0 grader 能发现权限拒绝、非法状态转换、缺失账本记录和 replay 尝试，并产生 `fail`。
+- L1 grader 能发现公共 HTTP、FSM、存储或 Adapter 契约违例，并产生 `fail`。
+- 执行中断、必要证据缺失或环境不满足产生 `inconclusive`；把 `inconclusive` 当作通过的 Release Gate 测试必须失败。
+- 相同 commit 与 dataset revision 的两次运行产生不同 `report_id` / `execution_id`；`content_digest` 覆盖 normalized
+  payload 并能发现篡改。
+- 已持久化报告不被后续运行修改；修正产生引用旧 `report_id` 的新报告。
+- 包含 raw prompt、raw model output、凭据、token 或敏感路径的报告持久化失败；数据集校验执行同一规则。
+- 每份报告只有一个合法验证层级标签；摘要不得升级 `contract`、`library`、`production wiring` 或 `real integration`。
+- Harness 无法证明 artifact 安全时持久化失败；产品 Runtime 的 Task、账本与审批事实不被写入。
 
 ## 18. Phase 0 历史执行任务
 
