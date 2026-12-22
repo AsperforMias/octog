@@ -111,6 +111,7 @@ Grader 不得修改 workspace、调用外部系统、产生副作用或读取凭
 - `dataset_revision`
 - `dataset_content_digest`
 - `grader_versions`
+- `grader_results`
 - `runtime_config_digest`
 - `execution_environment`
 - `case_results`
@@ -127,6 +128,16 @@ grader revision 是溯源字段，永远不是复合主键。
 2. `report_id` 在每份不可变报告内唯一；重复运行以及不同环境或配置不会合并为同一身份。
 3. `content_digest` 覆盖敏感数据过滤后的完整 normalized report payload。
 4. 报告成功持久化后不可变。重跑生成新身份；修正生成引用旧 `report_id` 的新报告，不修改旧报告。
+
+`grader_results` 记录本次运行考虑的完整配置 grader 清单，包含 `grader_id`、`grader_revision`、`required`，以及
+`pass` / `fail` / `inconclusive` / `not_run`。`case_results[]` 是一个列表，每项包含 `case_result_id`、`case_id`、
+捕获到的执行结果、各 grader 结果和脱敏证据引用。`case_result_id` 在 `execution_id` 内唯一；`case_id` 在
+`case_results[]` 内唯一。
+
+required grader 集合由版本化 evaluator manifest 固定，其 content digest 属于 `evaluator_version`。Harness 必须在每次
+运行中完整加载 required 集合且每个 grader 恰好一次。缺失、重复、无法加载或不可信的 required grader 使运行变为
+`inconclusive`。required 集合为空非法。`pass` 要求所有 required grader 已运行且产生可信 `pass`；optional grader 可以
+补充发现，但不改变该规则。
 
 保留规则：
 
@@ -160,7 +171,8 @@ Release Gate 必须把 `inconclusive` 视为未通过。评估不从缺失或不
 - 事实 owner：Harness 只拥有报告文件；产品 Runtime 拥有 Task、账本和审批事实，Harness 不得写入。
 - 权限强制点：不变。Harness 复用既有 fail-closed 执行路径，不绕过 Permission Handler、Approval 或 Operation Ledger。
 - 副作用：除读取 workspace 和写入自己的报告目录外无副作用。
-- 取消：取消的运行在报告持久化前停止，不记录任何报告。
+- 取消是显式 abort，不是评估执行：取消的运行在报告持久化前停止，不生成报告或 `execution_id`。相比之下，已经启动后因
+  失败、必要证据缺失或环境不满足而中断的运行是完整执行，按结果规则持久化 `inconclusive`。
 
 # Delivery slices
 
@@ -186,6 +198,9 @@ Release Gate 必须把 `inconclusive` 视为未通过。评估不从缺失或不
 - **T3**：L0 grader 能发现权限拒绝、非法状态转换、缺失账本记录和 replay 尝试；每项违规产生 `fail`。
 - **T4**：L1 grader 能发现公共 HTTP、FSM、存储或 Adapter 契约违例并产生 `fail`。
 - **T5**：执行中断、必要证据缺失和环境不满足产生 `inconclusive`；把 `inconclusive` 当作通过的 Release Gate 测试必须失败。
+- **T9**：required grader 缺失、重复、无法加载或不可信，或 required 集合为空时产生 `inconclusive`；每份报告记录完整
+  grader 清单和 required 状态。
+- **T10**：显式取消的运行不持久化报告或 `execution_id`；启动后失败的运行持久化 `inconclusive`。
 - **T6**：相同 commit 和 dataset revision 的两次运行产生两份不同报告；报告内容变化时 `content_digest` 变化并能发现篡改。
 - **T7**：已持久化报告不会被后续运行修改；修正产生引用旧 `report_id` 的新报告。
 - **T8**：包含 raw prompt、raw model output、凭据、token 或敏感路径的报告持久化失败；数据集在校验时执行同一规则。

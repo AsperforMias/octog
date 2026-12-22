@@ -129,6 +129,7 @@ Every run writes one immutable report with:
 - `dataset_revision`
 - `dataset_content_digest`
 - `grader_versions`
+- `grader_results`
 - `runtime_config_digest`
 - `execution_environment`
 - `case_results`
@@ -148,6 +149,18 @@ Identity rules:
 3. `content_digest` covers the complete normalized report payload after sensitive-data filtering.
 4. A report is immutable after successful persistence. Reruns create new identities; corrections
    create a new report referencing the prior `report_id` without mutating it.
+
+`grader_results` records every configured grader considered by the run, with `grader_id`,
+`grader_revision`, `required`, and `pass` / `fail` / `inconclusive` / `not_run`. `case_results[]`
+is a list with `case_result_id`, `case_id`, the captured execution result, per-grader results, and
+references to sanitized evidence. `case_result_id` is unique within `execution_id`; `case_id` is
+unique within `case_results[]`.
+
+The required-grader set is fixed by a versioned evaluator manifest, whose content digest is part of
+`evaluator_version`. The harness must load the complete required set exactly once per run. A
+missing, duplicate, unloadable, or untrusted required grader makes the run `inconclusive`. An
+empty required set is invalid. A `pass` requires every required grader to have run and produced a
+trusted `pass`; optional graders may record additional findings without changing this rule.
 
 Retention rules:
 
@@ -188,7 +201,10 @@ missing or untrusted evidence, and no Phase 24 deliverable implements a release 
 - Permission enforcement: unchanged. The harness reuses existing fail-closed execution paths and
   never bypasses Permission Handler, Approval, or Operation Ledger.
 - Side effects: none beyond reading the workspace and writing its own report directory.
-- Cancellation: a cancelled run stops before report persistence and records nothing.
+- Cancellation is an explicit abort, not an evaluation execution: a cancelled run stops before
+  report persistence and records no report or `execution_id`. By contrast, a run that starts and is
+  interrupted by a failure, missing required evidence, or an unsatisfied environment is a complete
+  execution and persists `inconclusive` under the outcome rules.
 
 # Delivery slices
 
@@ -221,6 +237,10 @@ and records exact-SHA evidence in the closing comment of its tracking issue.
   yields `fail`.
 - **T5**: interrupted execution, missing required evidence, and an unsatisfied environment produce
   `inconclusive`; a Release Gate treating `inconclusive` as passing fails the gate test.
+- **T9**: a missing, duplicate, unloadable, or untrusted required grader, or an empty required
+  set, produces `inconclusive`; every report records the complete grader list and required state.
+- **T10**: an explicitly cancelled run persists no report or `execution_id`; a failed run after
+  startup persists `inconclusive`.
 - **T6**: two runs with the same commit and dataset revision produce two distinct reports;
   `content_digest` changes when report content changes and detects tampering.
 - **T7**: a persisted report cannot be mutated by a later run; corrections produce a new report
