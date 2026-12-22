@@ -7,7 +7,7 @@ description: "Phase 23 提案：以目录级 YAML 声明 Agent，把每个子 ag
 
 - Proposal Name: `phase23_declarative_agent_orchestration`
 - Start Date: 2026-12-22
-- RFC PR: [octog/octog#0006](https://github.com/octog/octog/pull/0006)
+- RFC PR: [octog/octog#6](https://github.com/octog/octog/pull/6)
 - Design Discussion: [octog/octog/discussions/2](https://github.com/octog/octog/discussions/2)
 
 # Summary
@@ -102,7 +102,7 @@ F3 与 Evolution L1 写侧（`SkillFilePort`）是两条路径，不混用；`Sk
 | 编号 | 决策 |
 | --- | --- |
 | **D0 Plugin 与 EngineKind** | 不新增 `EngineKind` 变体。harness plugin 仅作为 ACP launcher 的数据来源，传输只有 `acp-stdio`；plugin id ≠ engine id；不得自创执行协议。发现 ≠ 信任 ≠ 启用。 |
-| **D1 命名与兼容白名单** | 内核与配置字段一律使用 octog 命名，不引入上游 Python 模块路径作为兼容策略 ID；外部 harness 名由 adapter 做别名映射。白名单精确放行 `executor.type`、`executor.config.harness`、`executor.config.smart_routing_harness` 三个路径，不得扩大至整个 `executor.config`。 |
+| **D1 命名与别名兼容白名单** | 内核与配置字段一律使用 octog 命名，不引入上游 Python 模块路径作为兼容策略 ID；外部 harness 名由 adapter 做别名映射。**别名兼容白名单**精确放行 `executor.type`、`executor.config.harness`、`executor.config.smart_routing_harness` 三个路径，不得扩大至整个 `executor.config`。它与 §2.7 的**验收 diff 白名单**是两个独立集合：前者规定 adapter 能映射哪些上游键，后者规定 `examples/polly` 相对上游允许在哪些键上不同。 |
 | **D2 子会话状态机** | 新增 `WaitingChildren` 状态：`Running → WaitingChildren → Queued → Running(新 Attempt) → Completed/Failed`。子完成 ≠ 父完成；子失败不必然父失败，必须唤醒父 brain 决策；父进 `Completed` 前全部后代必须终态。 |
 | **D3 重启与恢复** | 重启后处于 `Queued` 的子 Task 一律转 `NeedsHumanCheck`，不自动重放。人工确认 → `Queued` 必须审计且幂等，不覆盖原 Operation 记录，并保留恢复原因。 |
 | **D4 续聊、互斥与 Fencing** | 续聊优先走 ACP session resume；不支持则经 checkpoint → 摘要 → 选定事件 → 新 session。运行中 `send` 直接返回 `Busy`。每个 Attempt 持递增 fencing token 约束 worker 数据面；控制面写操作由 orchestrator epoch 校验。 |
@@ -175,7 +175,6 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 | `WaitingChildren` | 某子 Task 失败 | `Queued`（唤醒 brain，新 Attempt，由 brain 决定后续） |
 | `WaitingChildren` | 某子 Task 完成，且全部后代已终态 | `Queued`（唤醒 brain，新 Attempt） |
 | `WaitingChildren` | 某子 Task 完成，仍有其他后代未终态 | 保持 `WaitingChildren`（本次事件仍入收件箱） |
-| `WaitingChildren` | brain 确认完成且所有后代终态 | `Completed` |
 | `WaitingChildren` | 父 Task 被明确取消 | `Cancelled`（向非终态后代传播取消） |
 | `WaitingChildren` | 等待超时或后代状态对账异常 | `NeedsHumanCheck` |
 
@@ -186,6 +185,7 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 - **锁与 token**：`WaitingChildren` 是父 Attempt 已结束的挂起态。进入时释放父 Task 的全部资源锁；
   唤醒后仍走 `Queued → Running` 的既有规则，由 Scheduler 重新获取锁并启动新 Attempt；已结束 Attempt 的
   Scoped Token 与 fencing token 失效，不继承到新 Attempt。
+- **没有 `WaitingChildren → Completed` 直接边**：挂起态没有执行权限，无法运行 brain turn。父 Task 完成（要求全部后代终态）只能发生在被唤醒的新 Attempt 内，走既有 `Running → Completed`；若仍有非终态后代，brain turn 结束后回到 `WaitingChildren`。
 - **边界语义**：超时 ≠ worker 已停止，取消请求 ≠ 取消完成。进入 `NeedsHumanCheck` 后保留后代状态、Attempt 与
   Operation 记录，确认停止后再释放资源。
 
@@ -281,7 +281,7 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
      （实测按约 2.3 字符/token 估算，预留 system prompt/工具 schema），codex 同时卡单条消息 1,048,576 字符上限，
      并记录 `used` 回落作为自动压缩事件；`usage_update.size` 仅作遥测。关键编排状态必须落账本并可经 `sys_*` 回查。
 
-## 2.7 `examples/polly` 兼容白名单
+## 2.7 `examples/polly` 验收 diff 白名单
 
 文件级：`examples/polly/config.yaml`、`agents/{agy,claude_code,codex,cursor,hermes,opencode,pi}/config.yaml`、
 `skills/{investigate,fanout,cross-review}/SKILL.md` 除下列键外按上游原样读取。
@@ -297,11 +297,11 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 | `executor.config.harness` | adapter 把外部 harness 名映射到 octog 规范名（D1） |
 | `executor.config.smart_routing_harness` | 上游语义 octog 无对应，P0 忽略（D1） |
 
-白名单含少量非授权键（`sandbox` / `os_env.type`），因为 octog 无法兑现它们。白名单之外的任何差异都使 T1 失败。
+本白名单（验收 diff 白名单）与 D1 的别名兼容白名单相互独立：后者是它的真子集，只约束 adapter 的键映射。验收白名单含少量非授权键（`sandbox` / `os_env.type`），因为 octog 无法兑现它们。白名单之外的任何差异都使 T1 失败。
 
 ## 2.8 验收测试（T1–T8）
 
-- **T1 白名单 diff**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7 的键内；
+- **T1 验收 diff 白名单**：`git diff --no-index <upstream>/examples/polly <octog>/examples/polly` 仅落在 §2.7 的键内；
   `octog agents validate examples/polly` 通过（8 个 YAML + 3 个 `SKILL.md`）。
 - **T2 启动与就绪**：`sys_session_get_info.configured_harnesses` 返回 7 个约定键，已装 claude-code/codex 为 `true`，
   其余报 `false` / `"binary-missing"` / `"needs-auth"` / `"version-too-low"`；brain 不就绪时 `octog run` 直接失败。

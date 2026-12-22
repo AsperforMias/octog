@@ -7,7 +7,7 @@ English | [简体中文](0006-phase23-declarative-agent-orchestration.md)
 
 - Proposal Name: `phase23_declarative_agent_orchestration`
 - Start Date: 2026-12-22
-- RFC PR: [octog/octog#0006](https://github.com/octog/octog/pull/0006)
+- RFC PR: [octog/octog#6](https://github.com/octog/octog/pull/6)
 - Design Discussion: [octog/octog/discussions/2](https://github.com/octog/octog/discussions/2)
 
 # Summary
@@ -112,7 +112,7 @@ and reuses the existing directory and path validation.
 | # | Decision |
 | --- | --- |
 | **D0 Plugin and EngineKind** | No new `EngineKind` variant. A harness plugin is only a data source for the ACP launcher; the only transport is `acp-stdio`; plugin id ≠ engine id; no self-invented execution protocol. Discovery ≠ trust ≠ enablement. |
-| **D1 Naming and compatibility whitelist** | Kernel and config fields always use octog names; upstream Python module paths are never compatibility policy IDs; the adapter maps external harness names. The whitelist admits exactly three paths — `executor.type`, `executor.config.harness`, `executor.config.smart_routing_harness` — and must not be widened to all of `executor.config`. |
+| **D1 Naming and alias compatibility whitelist** | Kernel and config fields always use octog names; upstream Python module paths are never compatibility policy IDs; the adapter maps external harness names. The **alias compatibility whitelist** admits exactly three paths — `executor.type`, `executor.config.harness`, `executor.config.smart_routing_harness` — and must not be widened to all of `executor.config`. It is independent of the **acceptance diff whitelist** in §2.7: the former governs which upstream keys the adapter maps, the latter governs on which keys `examples/polly` may differ from upstream. |
 | **D2 Sub-session state machine** | Add `WaitingChildren`: `Running → WaitingChildren → Queued → Running(new Attempt) → Completed/Failed`. A child finishing ≠ the parent finishing; a child failure does not necessarily fail the parent and must wake the parent brain to decide; every descendant must be terminal before the parent reaches `Completed`. |
 | **D3 Restart and recovery** | After a restart, child Tasks in `Queued` move to `NeedsHumanCheck` and are never replayed automatically. Human confirmation → `Queued` must be audited and idempotent, must not overwrite the original Operation record, and must keep the recovery reason. |
 | **D4 Follow-up, mutual exclusion and fencing** | Named follow-up prefers ACP session resume; without it, checkpoint → summary → selected events → new session. A `send` to a running session returns `Busy` immediately. Each Attempt carries a monotonically increasing fencing token that constrains the worker data plane; control-plane writes are checked against an orchestrator epoch. |
@@ -193,7 +193,6 @@ cannot rely on the start-up tool list.
 | `WaitingChildren` | A child Task fails | `Queued` (wake the brain, new Attempt; the brain decides what follows) |
 | `WaitingChildren` | A child Task completes and all descendants are terminal | `Queued` (wake the brain, new Attempt) |
 | `WaitingChildren` | A child Task completes while other descendants are non-terminal | Stays `WaitingChildren` (the event still enters the inbox) |
-| `WaitingChildren` | The brain confirms completion and all descendants are terminal | `Completed` |
 | `WaitingChildren` | The parent Task is explicitly cancelled | `Cancelled` (cancel propagates to non-terminal descendants) |
 | `WaitingChildren` | Wait timeout or descendant state reconciliation anomaly | `NeedsHumanCheck` |
 
@@ -207,6 +206,7 @@ cannot rely on the start-up tool list.
   all of the parent Task's resource locks; waking still follows the existing `Queued → Running` rule, with the Scheduler
   re-acquiring the locks and starting a new Attempt; the ended Attempt's Scoped Tokens and fencing token are invalid and
   are not inherited by the new Attempt.
+- **There is no direct `WaitingChildren → Completed` edge**: the suspended state has no execution authority and cannot run a brain turn. The parent Task can only complete (requiring all descendants terminal) inside the woken new Attempt, through the existing `Running → Completed`; if descendants are still non-terminal, the Task returns to `WaitingChildren` when the brain turn ends.
 - **Boundary semantics**: a timeout ≠ the worker has stopped; a cancel request ≠ the cancel completed. Entering
   `NeedsHumanCheck` keeps descendant state, Attempts and Operation records; resources are released only after the stop
   is confirmed.
@@ -336,7 +336,7 @@ Gate 0's MCP stdio stub proves protocol reachability only; it does not prove a d
      limit per message, and a drop in `used` is recorded as an auto-compaction event; `usage_update.size` is telemetry
      only. Critical orchestration state must live in the ledger and be queryable through `sys_*`.
 
-## 2.7 `examples/polly` compatibility whitelist
+## 2.7 `examples/polly` acceptance diff whitelist
 
 Files: `examples/polly/config.yaml`, `agents/{agy,claude_code,codex,cursor,hermes,opencode,pi}/config.yaml`,
 `skills/{investigate,fanout,cross-review}/SKILL.md` are read as upstream except for the keys below.
@@ -352,12 +352,12 @@ Files: `examples/polly/config.yaml`, `agents/{agy,claude_code,codex,cursor,herme
 | `executor.config.harness` | The adapter maps the external harness name to the octog canonical name (D1) |
 | `executor.config.smart_routing_harness` | No octog equivalent; ignored in P0 (D1) |
 
-The whitelist contains a few non-authorization keys (`sandbox` / `os_env.type`) because octog cannot honour them. Any
+This whitelist (the acceptance diff whitelist) is independent of the alias compatibility whitelist in D1, which is a proper subset of it and only constrains the adapter's key mapping. The whitelist contains a few non-authorization keys (`sandbox` / `os_env.type`) because octog cannot honour them. Any
 difference outside the whitelist fails T1.
 
 ## 2.8 Acceptance tests (T1–T8)
 
-- **T1 Whitelist diff**: `git diff --no-index <upstream>/examples/polly <octog>/examples/polly` touches only the keys in
+- **T1 Acceptance diff whitelist**: `git diff --no-index <upstream>/examples/polly <octog>/examples/polly` touches only the keys in
   §2.7; `octog agents validate examples/polly` passes (8 YAML files + 3 `SKILL.md`).
 - **T2 Start-up and readiness**: `sys_session_get_info.configured_harnesses` returns the 7 agreed keys; installed
   claude-code/codex are `true`, the others report `false` / `"binary-missing"` / `"needs-auth"` / `"version-too-low"`;
