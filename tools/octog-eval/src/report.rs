@@ -279,42 +279,43 @@ pub fn persist(dir: &Path, report: &Report) -> EvalResult<PathBuf> {
         )
     })?;
     let path = dir.join(format!("{}.json", report.report_id));
-    if path.exists() {
-        return Err(EvalError::new(
-            "$.report_id",
-            "report_already_exists",
-            format!(
-                "report {} already exists and is immutable",
-                report.report_id
-            ),
-        ));
-    }
-    // Immutability enforcement point: the final name is produced by an atomic rename of a
-    // fully written temporary file in the same directory. A write failure removes the
-    // temporary file and leaves no partial report behind, so a failed persistence never
-    // creates a damaged "immutable" artifact (RFC 0015: immutable after *successful* persistence).
-    let temp = dir.join(format!(".{}.{}.tmp", report.report_id, new_id()));
-    let write = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(&body)?;
-        file.sync_all()
-    })();
-    if let Err(err) = write {
-        let _ = std::fs::remove_file(&temp);
+    // Immutability enforcement point: `create_new` is the atomic no-clobber primitive, so a
+    // second write to the same report_id fails instead of replacing the original (RFC 0015 T7).
+    // The body is already serialized, so the only remaining failure is I/O; on failure the
+    // partially written file is removed again, leaving no damaged "immutable" artifact behind
+    // (RFC 0015: immutable after *successful* persistence).
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(EvalError::new(
+                "$.report_id",
+                "report_already_exists",
+                format!(
+                    "report {} already exists and is immutable",
+                    report.report_id
+                ),
+            ));
+        }
+        Err(err) => {
+            return Err(EvalError::new(
+                "$.report_id",
+                "io_error",
+                format!("cannot create report: {err}"),
+            ));
+        }
+    };
+    if let Err(err) = file.write_all(&body).and_then(|()| file.sync_all()) {
+        // Roll back the partial file; if removal fails too, surface the write error, because
+        // the report must not be treated as persisted.
+        let _ = std::fs::remove_file(&path);
         return Err(EvalError::new(
             "$.report_id",
             "io_error",
             format!("cannot write report: {err}"),
-        ));
-    }
-    // `rename` overwrites on Unix but the existence check above guards the final name; the
-    // check-then-rename window cannot collide because `report_id` is a fresh UUID per report.
-    if let Err(err) = std::fs::rename(&temp, &path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(EvalError::new(
-            "$.report_id",
-            "io_error",
-            format!("cannot publish report: {err}"),
         ));
     }
     Ok(path)
