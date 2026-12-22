@@ -33,7 +33,7 @@
 
 ## 语言规则
 
-完整规则见 [AGENTS.md](AGENTS.md)「语言规则」，投稿时至少要满足：
+完整规则见 [AGENTS.md](AGENTS.md) “Language rules” 节，投稿时至少要满足：
 
 - **代码注释一律英文**（含文档注释、日志、错误文案、测试断言消息），源码里不写中文注释；
 - **Issue、PR 标题与正文、Discussion、commit message 一律英文**，可附中文翻译但不替代英文正文；

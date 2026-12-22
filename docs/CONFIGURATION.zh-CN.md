@@ -104,4 +104,3 @@
 
 配置错误只输出键名、字段名和脱敏原因，不输出路径值、凭据或请求体。常见退出码与处理步骤见
 [TROUBLESHOOTING.zh-CN.md](TROUBLESHOOTING.zh-CN.md)。主服务退出码 `2` 表示配置加载或校验失败。
-

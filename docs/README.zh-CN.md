@@ -88,4 +88,4 @@ Issue、PR 和 exact-Head CI 证据为准。
 - 本仓库是公开仓库，文档必须对外部读者可读：不写客户或合作方名称，不链需内网鉴权的文档，引用一律用公开 issue / PR / RFC / 上游文档。
 - 代码示例必须与规格一致；规格改了要同步相关文档。
 - 提交文档改动时同步更新本索引。
-- 语言规则见 [AGENTS.md](../AGENTS.md)「语言规则」：代码注释、Issue、PR 标题与正文、Discussion 与文档默认英文；README 与运维文档保留中英两份（`*.zh-CN.md`）；RFC 中英各一份。
+- 语言规则见 [AGENTS.md](../AGENTS.md) “Language rules” 节：代码注释、Issue、PR 标题与正文、Discussion 与文档默认英文；README 与运维文档保留中英两份（`*.zh-CN.md`）；RFC 中英各一份。

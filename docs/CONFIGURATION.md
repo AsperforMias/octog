@@ -98,7 +98,7 @@ RFC 0268. Key runtime rules:
 - These capabilities are used only through dedicated Composition accessors; they have no HTTP entry
   point or automatic trigger.
 
-See [docs/rfcs/0268-phase21-controlled-evolution.md](rfcs/0268-phase21-controlled-evolution.md) for
+See [docs/rfcs/0268-phase21-controlled-evolution.en.md](rfcs/0268-phase21-controlled-evolution.en.md) for
 full fields, defaults, failure semantics, and audit boundaries.
 
 ## Supervisor configuration

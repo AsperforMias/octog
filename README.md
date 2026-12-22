@@ -28,7 +28,7 @@ octog lets you:
 - **🔒 Keep "safety and recovery" as inspectable facts, not promises in prose.** Resource keys are
   sorted and acquired as a batch in one `BEGIN IMMEDIATE` transaction; a conflict rolls the whole
   batch back. Entering `WaitingApproval` releases the locks; on grant the Task re-acquires them,
-  verifies the Worktree `HEAD` and atomically consumes a 30-second one-shot ticket. `HEAD` drift
+  verifies the Worktree `HEAD` and atomically consumes a 45-second one-shot ticket. `HEAD` drift
   moves the Task to `NeedsHumanCheck`.
 
 - **📒 Never replay a side effect.** `Executing` is committed before the external call; after a

@@ -90,4 +90,3 @@ Prompt，不注册工作，不启动 Engine 调用。
 它们只能通过 Composition 的专用访问器在进程内使用。Tool 依赖真实 Docker；Core 的真实 cargo 门禁默认
 测试是 `#[ignore]`。相关安全边界以 [PROJECT_SPEC.md](PROJECT_SPEC.md) 和
 [DEPLOYMENT.zh-CN.md](DEPLOYMENT.zh-CN.md) 为准，不得从 HTTP 语义倒推成自动触发器。
-

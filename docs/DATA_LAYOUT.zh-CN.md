@@ -72,4 +72,3 @@ Core Worktree 位于 `<data_dir>/<worktree_root>/<request_id>`，分支名为 `e
 - Evolution 审计和副作用账本是持久事实；恢复时不能重放 `Executing` 或伪造 `Unknown`。
 - `worktrees/` 可能引用源仓库 `.git` 中的元数据。不要只删半个 Worktree；按 Git 的 Worktree 元数据
   一起处理。
-

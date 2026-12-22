@@ -175,9 +175,9 @@ The repository contains both Chinese and English text. English is the default fo
 
 2. **English-default README with a Chinese copy**: `README.md` is the English primary version and `README.zh-CN.md` is the Chinese version. Changing one requires changing the other in the same PR, and both keep language-switch links at the top.
 
-3. **Every RFC exists in both Chinese and English**: submit `docs/rfcs/NNNN-name.md` (Chinese) and `docs/rfcs/NNNN-name.en.md` (English) with the same number and semantically identical content; see the “Language requirement” section of [docs/rfcs/README.md](docs/rfcs/README.md). An RFC with only one version does not enter review.
+3. **Every RFC exists in both Chinese and English**: submit `docs/rfcs/NNNN-name.md` (Chinese) and `docs/rfcs/NNNN-name.en.md` (English) with the same number and semantically identical content; see the “Language requirement” section of [docs/rfcs/README.en.md](docs/rfcs/README.en.md). An RFC with only one version does not enter review.
 
-4. **Issues, PRs, and Discussions are in English**: issue and PR titles follow conventional commit style (`feat:`, `fix:`, …); PR bodies use the English `.github/pull_request_template.md` and check items are ticked in English. Issues, PR bodies, and Discussions must be written in English; a Chinese translation may be attached but does not replace the English text.
+4. **Issues, PRs, and Discussions are in English**: PR titles follow conventional commit style (`feat:`, `fix:`, …); PR bodies use the English `.github/pull_request_template.md` and check items are ticked in English. Issues, PR bodies, and Discussions must be written in English; a Chinese translation may be attached but does not replace the English text.
 
 5. **Commit messages are in English**: keep them consistent with PR language to avoid mixed Chinese/English history. This rule applies from the moment it is written; historical commits are not rewritten.
 
