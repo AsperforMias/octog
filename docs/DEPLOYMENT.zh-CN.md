@@ -40,7 +40,7 @@ $env:OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 ```
 
 默认只绑定 `127.0.0.1`。不要把服务暴露到公网；仓库尚未交付 TLS、认证或反向代理配置。
-后续交付 `GET /metrics` 后同样适用该边界：部署默认应将其限制在可信监控网络，或通过反向代理实施访问控制；
+`GET /metrics` 已按同一边界交付：部署默认应将其限制在可信监控网络，或通过反向代理实施访问控制；
 不得将未受保护的指标端点直接暴露于公网。即使指标快照经过 DLP 脱敏，指标名称、标签与运行状态仍可能泄露系统信息。
 
 ## 主服务路由（Phase 18～20 装配）
@@ -54,6 +54,7 @@ $env:OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS = "10000"
 | 存活 / 就绪 | `GET /healthz`、`GET /readyz` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | Task API 与 Schema | `/api/tasks`、`/api/schema/tasks` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | 运行状态快照 | `GET /api/status` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
+| Prometheus 指标 | `GET /metrics`（与 `/api/status` 同一快照；无 authenticator） | 是（Phase 7 库级导出） | 是 | 是 | 本地进程 `NOT_RUN` |
 | Task Watchdog SSE | `GET /api/watchdog/events` | 是 | 是 | 是 | 本地进程 `NOT_RUN` |
 | Phase 20 Inbox | `GET /api/inbox`、`POST /api/inbox/{intent_id}/close`、`POST /api/inbox/{intent_id}/ignore` | 是 | 是 | 是 | 本地进程 / 真实通知通道 `NOT_RUN` |
 | trusted-host status / outcome | `/api/trusted-host/retention-orchestration/...` | 是 | 是 | 是（fail-closed） | `NOT_RUN` |
@@ -270,7 +271,9 @@ D-01…D-11 用脚本化的假子进程与临时 Git 仓库覆盖（`cargo test 
 
 ## 验证
 1. 创建、查询、取消 Task：调用 `POST/GET /api/tasks`。
-2. 观察运行状态：`GET /api/status`，返回脱敏后的 `RuntimeStatusMonitor` 快照。
+2. 观察运行状态：`GET /api/status`，返回脱敏后的 `RuntimeStatusMonitor` 快照；
+   `GET /metrics` 以 Prometheus 文本格式输出同一快照，供抓取任务使用。两条路由都没有 authenticator，
+   请把 `/metrics` 限制在可信监控网络内，或由反向代理实施访问控制；不要暴露到公网。
 3. 读取 SSE：连接 `GET /api/watchdog/events`，事件类型为 `task_timeout`。
 4. 跑四条固定门禁：
 

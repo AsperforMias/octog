@@ -36,7 +36,10 @@ impl StructuredEvent {
 /// Deterministic, machine-readable metrics export.
 ///
 /// Labels are restricted to snapshot values that are already sanitized. No prompt, model output,
-/// credential, token, or path is accepted by this API.
+/// credential, token, or path is accepted by this API. Engine labels are escaped here and
+/// de-duplicated per metric, so one exposition never carries the same name and label set twice.
+/// The output ends with a line feed, as the Prometheus text format 0.0.4 requires of the last
+/// line.
 pub fn export_metrics(snapshot: &RuntimeSnapshot) -> String {
     let mut lines = Vec::new();
     for count in &snapshot.tasks.counts {
@@ -61,16 +64,42 @@ pub fn export_metrics(snapshot: &RuntimeSnapshot) -> String {
             "octog_queue_capacity{{tier=\"{index}\"}} {capacity}"
         ));
     }
-    for engine in &snapshot.engines.registered {
-        lines.push(format!("octog_engines_registered{{engine=\"{engine}\"}} 1"));
+    push_engine_lines(
+        &mut lines,
+        "octog_engines_registered",
+        &snapshot.engines.registered,
+    );
+    push_engine_lines(
+        &mut lines,
+        "octog_engines_preferred",
+        &snapshot.engines.preferred,
+    );
+    push_engine_lines(
+        &mut lines,
+        "octog_engines_fallback",
+        &snapshot.engines.fallback,
+    );
+    let mut body = lines.join("\n");
+    body.push('\n');
+    body
+}
+
+/// Appends one `<name>{engine="<id>"} 1` line per distinct rendered label, in first-seen order.
+///
+/// The id is escaped so a quote or newline inside a configured id cannot terminate the label or
+/// inject another exposition line. The same id may be listed by both Tracks; emitting each
+/// rendered label once keeps the name and label set unique, which the text format requires.
+/// De-duplication keys on the rendered value so it never depends on the escaper being injective.
+fn push_engine_lines(lines: &mut Vec<String>, name: &str, engines: &[String]) {
+    let mut seen: Vec<String> = Vec::new();
+    for engine in engines {
+        let label = sanitize_label(engine);
+        if seen.contains(&label) {
+            continue;
+        }
+        seen.push(label.clone());
+        lines.push(format!("{name}{{engine=\"{label}\"}} 1"));
     }
-    for engine in &snapshot.engines.preferred {
-        lines.push(format!("octog_engines_preferred{{engine=\"{engine}\"}} 1"));
-    }
-    for engine in &snapshot.engines.fallback {
-        lines.push(format!("octog_engines_fallback{{engine=\"{engine}\"}} 1"));
-    }
-    lines.join("\n")
 }
 
 /// Deterministic, sanitized audit export for lifecycle events.
