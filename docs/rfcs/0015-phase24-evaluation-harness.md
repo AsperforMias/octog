@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000：Phase 24——评估 Harness 与验收证据契约"
+title: "RFC 0015：Phase 24——评估 Harness 与验收证据契约"
 description: "Phase 24 提案：dev-only 评估 Harness、回归数据集、确定性 L0/L1 grader、绑定精确溯源的不可变证据报告、fail-closed 结果语义，以及评估结论与发布决策的显式分离。"
 ---
 
-简体中文 | [English](0000-phase24-evaluation-harness.en.md)
+简体中文 | [English](0015-phase24-evaluation-harness.en.md)
 
 - Proposal Name: `phase24_evaluation_harness_and_acceptance_evidence`
 - Start Date: 2026-12-22
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#15](https://github.com/octog/octog/pull/15)
 - Design Discussion: [octog/octog/discussions/7](https://github.com/octog/octog/discussions/7)
 
 # Summary

@@ -1,13 +1,13 @@
 ---
-title: "RFC 0000: Phase 24 — Evaluation Harness and Acceptance Evidence Contract"
+title: "RFC 0015: Phase 24 — Evaluation Harness and Acceptance Evidence Contract"
 description: "Phase 24 proposal: a dev-only evaluation harness with regression datasets, deterministic L0/L1 graders, immutable provenance-bound evidence reports, fail-closed outcomes, and an explicit separation between evaluation results and release decisions."
 ---
 
-English | [简体中文](0000-phase24-evaluation-harness.md)
+English | [简体中文](0015-phase24-evaluation-harness.md)
 
 - Proposal Name: `phase24_evaluation_harness_and_acceptance_evidence`
 - Start Date: 2026-12-22
-- RFC PR: [octog/octog#0000](https://github.com/octog/octog/pull/0000)
+- RFC PR: [octog/octog#15](https://github.com/octog/octog/pull/15)
 - Design Discussion: [octog/octog/discussions/7](https://github.com/octog/octog/discussions/7)
 
 # Summary
