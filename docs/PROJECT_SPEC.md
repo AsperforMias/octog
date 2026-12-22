@@ -940,8 +940,8 @@ Running
    |                +-------> Queued
    |                |
    |                +-------> NeedsHumanCheck
-   |
-   +-------> Cancelled
+   |                |
+   |                +-------> Cancelled
    |
    +-------> Completed
    |
