@@ -141,7 +141,7 @@ turns “trigger one brain turn” into “re-enqueue once per notification”.
 
 - **Reject `yolo: true` / `permission_mode: auto`**: no type representation, rejected at validation. Unattended fan-out
   relies on operator standing authorization declared in `[agent_defaults]` by `(purpose category, tool scope, TTL)`, plus
-  a 45-second one-shot ticket issued and consumed at execution time (spec §10.3 step 13).
+  a 45-second one-shot ticket issued and consumed at execution time (spec §10.3 step 13; the spec's 45 seconds governs, and the 30 seconds in the Discussion draft is not adopted).
 - **YAML crate**: `yaml_serde` (0.10.7, maintained by the YAML organization, declared MSRV 1.82, MIT OR Apache-2.0),
   semantically identical to `serde_yaml` (duplicate keys are errors, tags are kept, merge keys need an explicit
   `apply_merge()`); `noyalib-serde-yaml` is the fallback only. `noyalib`'s native API silently applies last-wins to
@@ -196,6 +196,9 @@ cannot rely on the start-up tool list.
 | `WaitingChildren` | The parent Task is explicitly cancelled | `Cancelled` (cancel propagates to non-terminal descendants) |
 | `WaitingChildren` | Wait timeout or descendant state reconciliation anomaly | `NeedsHumanCheck` |
 
+- **No human-resume entry**: `WaitingChildren → Queued` is triggered only by the two child terminal events in the table.
+  Human intervention goes through the wait timeout or a reconciliation anomaly into `NeedsHumanCheck`, and then to `Queued`
+  under the existing spec rule (a human decision to resume plus re-validation).
 - **Wake-up coalescing**: when several child Tasks reach a terminal state in the same batch, `(parent_task_id,
   parent_attempt_id)` is the idempotency key and produces exactly **one** wake-up event; the parent moves
   `WaitingChildren → Queued` only once. Later notifications stay in the inbox for the new Attempt to read.

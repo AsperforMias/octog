@@ -129,7 +129,7 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 
 - **拒绝 `yolo: true` / `permission_mode: auto`**：不给类型表示，校验期拒绝。无人值守 fanout 靠 operator 在
   `[agent_defaults]` 中按 `(目的类别, 工具范围, TTL)` 声明的常设授权 + 执行时签发并消费 45 秒一次性票据实现
-  （规格 §10.3 第 13 步）。
+  （规格 §10.3 第 13 步；以规格的 45 秒为准，Discussion 草稿中的 30 秒不采用）。
 - **YAML 解析 crate**：选定 `yaml_serde`（0.10.7，YAML 组织维护，声明 MSRV 1.82，MIT OR Apache-2.0），语义与
   `serde_yaml` 一致（重复键报错、tag 保留、merge key 需显式 `apply_merge()`）；`noyalib-serde-yaml` 仅作备选。
   `noyalib` 原生 API 重复键静默 last-wins、`serde-saphyr` 默认静默丢弃未知 tag，均不满足 fail-closed 要求。
@@ -178,6 +178,8 @@ D8 的备选「scheduler 消费 outbox 后按 roster 重新入队」（方案 A�
 | `WaitingChildren` | 父 Task 被明确取消 | `Cancelled`（向非终态后代传播取消） |
 | `WaitingChildren` | 等待超时或后代状态对账异常 | `NeedsHumanCheck` |
 
+- **没有人工恢复入口**：`WaitingChildren → Queued` 只由上表两种子 Task 终态事件触发。人工介入经等待超时或对账异常转入
+  `NeedsHumanCheck`，再按规格既有规则（人工决定恢复并重新校验）进入 `Queued`。
 - **唤醒合并（Coalescing）**：同批次多个子 Task 进入终态时，以 `(parent_task_id, parent_attempt_id)` 为幂等键
   只产生**一次**唤醒事件，父 Task 从 `WaitingChildren → Queued` 只迁移一次；后到通知留在收件箱供新 Attempt 读取。
 - **子 Task 进入 `NeedsHumanCheck` 不是终态**，不自动唤醒父 brain；父 Task 保持 `WaitingChildren` 继续等待其他后代。

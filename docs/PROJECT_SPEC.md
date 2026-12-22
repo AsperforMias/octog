@@ -974,7 +974,7 @@ NeedsHumanCheck
 | Created / Queued / Running / WaitingApproval | Cancelled | 用户取消且取消流程完成 |
 | Running / WaitingApproval | NeedsHumanCheck | 无法安全自动恢复或需要人工判断 |
 | Running | WaitingChildren | Phase 23：brain turn 结束且仍有非终态子 Task（RFC 0006） |
-| WaitingChildren | Queued | Phase 23：子 Task 终态事件（同批次合并为一次唤醒）或人工决定恢复 |
+| WaitingChildren | Queued | Phase 23：子 Task 失败，或子 Task 完成且全部后代已终态；同批次合并为一次唤醒（RFC 0006） |
 | WaitingChildren | Cancelled | Phase 23：用户取消，且取消已向全部非终态后代传播 |
 | WaitingChildren | NeedsHumanCheck | Phase 23：等待超时、后代状态对账异常或取消无法完成 |
 | NeedsHumanCheck | Queued | 人工决定恢复，且重新校验通过 |
@@ -984,7 +984,9 @@ NeedsHumanCheck
 
 `WaitingChildren`（Phase 23，RFC 0006）是父 Task 等待子 Task 的挂起态：进入时父 Attempt 已结束、资源锁已释放，
 唤醒后只能经 `Queued → Running` 由 Scheduler 重新获取锁并启动新 Attempt。子 Task 进入 `NeedsHumanCheck` 不是终态，
-不唤醒父 Task；同一批次多个子 Task 终态只合并为一次唤醒。挂起态没有执行权限，因此不存在
+不唤醒父 Task；子 Task 完成但仍有其他后代未终态时同样保持 `WaitingChildren`，事件只写入收件箱；同一批次多个子 Task 终态只合并为一次唤醒。
+`WaitingChildren` 没有人工恢复入口：人工介入经等待超时或对账异常转入 `NeedsHumanCheck`，再按 `NeedsHumanCheck → Queued` 恢复。
+挂起态没有执行权限，因此不存在
 `WaitingChildren → Completed` 直接边：父 Task 完成（要求全部后代终态）发生在被唤醒的新 Attempt 内，走既有的
 `Running → Completed`。
 
