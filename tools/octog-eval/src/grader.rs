@@ -490,7 +490,13 @@ impl Grader for HttpContractGrader {
         });
         let allowed = match path.as_str() {
             "/healthz" => Some(vec!["status", "version", "commit", "boot_id"]),
-            "/v1/tasks" => Some(vec!["task_id", "title", "status", "created_at_millis"]),
+            // Must stay in sync with `docs/API.md` and `TaskResponseDto` (`src/adapters/http/protocol.rs`).
+            "/api/tasks" => Some(vec![
+                "task_id",
+                "status",
+                "created_at_millis",
+                "updated_at_millis",
+            ]),
             _ => None,
         };
         let Some(allowed) = allowed else {

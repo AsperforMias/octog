@@ -242,6 +242,38 @@ fn l1_storage_and_adapter_detect_contract_violations() {
 }
 
 #[test]
+fn l1_http_task_route_matches_the_real_task_response_dto() {
+    let registry = builtin_registry().unwrap();
+    let id = "l1-http-contract";
+    // The real `TaskResponseDto` (`src/adapters/http/protocol.rs`) on the real route.
+    let conformant = json!({
+        "request": { "method": "POST", "path": "/api/tasks", "expected_status": 201 },
+        "response": { "status": 201, "body": {
+            "task_id": "t1", "status": "created",
+            "created_at_millis": 1766000000000u64, "updated_at_millis": 1766000000000u64
+        } }
+    });
+    assert_eq!(grade(&registry, id, conformant), Verdict::Pass);
+
+    // A field the public schema does not define must fail.
+    let extra_field = json!({
+        "request": { "method": "POST", "path": "/api/tasks", "expected_status": 201 },
+        "response": { "status": 201, "body": {
+            "task_id": "t1", "title": "x", "status": "created",
+            "created_at_millis": 1766000000000u64, "updated_at_millis": 1766000000000u64
+        } }
+    });
+    assert_eq!(grade(&registry, id, extra_field), Verdict::Fail);
+
+    // The pre-fix route does not exist in the product and stays inconclusive.
+    let nonexistent = json!({
+        "request": { "method": "POST", "path": "/v1/tasks", "expected_status": 201 },
+        "response": { "status": 201, "body": { "task_id": "t1" } }
+    });
+    assert_eq!(grade(&registry, id, nonexistent), Verdict::Inconclusive);
+}
+
+#[test]
 fn missing_evidence_is_a_structured_error_not_a_verdict() {
     let registry = builtin_registry().unwrap();
     let err = registry

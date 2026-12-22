@@ -513,6 +513,33 @@ fn grader_result(id: &str, required: bool, trusted: bool, status: GraderRunStatu
 }
 
 #[test]
+fn persist_never_overwrites_an_existing_report_and_leaves_no_partial_file() {
+    let repo = Repo::new(json!([passing_case("c1")]));
+    let reports = tempfile::tempdir().unwrap();
+    let request = repo.request(reports.path());
+    let request = RunRequest {
+        manifest: Some(manifest_of(&["l0-permission-denial"])),
+        ..request
+    };
+    let report = persisted(&run(&request)).clone();
+    let path = reports.path().join(format!("{}.json", report.report_id));
+    let original = std::fs::read(&path).unwrap();
+
+    // Persisting the same report again is refused and the original bytes are untouched.
+    let err = octog_eval::report::persist(reports.path(), &report).unwrap_err();
+    assert_eq!(err.code, "report_already_exists");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    // No temporary artifact survives a successful publish.
+    let leftovers: Vec<_> = std::fs::read_dir(reports.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
 fn a_release_gate_must_treat_inconclusive_as_not_passing() {
     // The harness does not implement a release gate, but the contract it must satisfy is
     // testable: only `pass` passes.

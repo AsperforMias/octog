@@ -65,6 +65,23 @@ const CREDENTIAL_PATTERNS: &[&str] = &[
     "api_key",
     "apikey",
     "password",
+    "token",
+];
+
+/// Lowercase key names that structurally hold a credential or token. The value under such a
+/// key is rejected whatever it looks like, because a JWT or opaque token matches no value
+/// pattern. RFC 0015 names credentials and tokens explicitly; a key-name check is the only
+/// way to catch arbitrary token formats.
+const CREDENTIAL_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "authorization",
 ];
 
 /// Substrings (lowercase, separators normalized to `/`) that mark a string as a sensitive path.
@@ -107,10 +124,17 @@ fn walk(value: &Value, path: &str) -> Option<SensitiveHit> {
             .enumerate()
             .find_map(|(index, item)| walk(item, &format!("{path}[{index}]"))),
         Value::Object(map) => map.iter().find_map(|(key, item)| {
-            if TRANSCRIPT_KEYS.contains(&key.to_ascii_lowercase().as_str()) {
+            let lowered_key = key.to_ascii_lowercase();
+            if TRANSCRIPT_KEYS.contains(&lowered_key.as_str()) {
                 return Some(SensitiveHit {
                     path: format!("{path}.{key}"),
                     kind: SensitiveKind::RawTranscript,
+                });
+            }
+            if CREDENTIAL_KEYS.contains(&lowered_key.as_str()) {
+                return Some(SensitiveHit {
+                    path: format!("{path}.{key}"),
+                    kind: SensitiveKind::Credential,
                 });
             }
             walk(item, &format!("{path}.{key}"))
@@ -163,6 +187,20 @@ mod tests {
         let hit = find_sensitive(&json!({ "case": { "prompt": "hello" } })).unwrap();
         assert_eq!(hit.path, "$.case.prompt");
         assert_eq!(hit.kind, SensitiveKind::RawTranscript);
+    }
+
+    #[test]
+    fn detects_token_fields_and_jwt_values() {
+        // RFC 0015 names `tokens` explicitly; a JWT value matches no key-based pattern.
+        assert_eq!(
+            find_sensitive(&json!({ "auth": { "token": "eyJhbGciOiJIUzI1NiJ9.e30.x" } }))
+                .map(|h| h.kind),
+            Some(SensitiveKind::Credential)
+        );
+        assert_eq!(
+            find_sensitive(&json!({ "a": "refresh_token=abc" })).map(|h| h.kind),
+            Some(SensitiveKind::Credential)
+        );
     }
 
     #[test]
