@@ -2449,7 +2449,8 @@ Phase 23 不得为无上游 ACP bridge 的 harness 手写协议，不得自动�
 - Evidence Report：`repo`、`commit_sha`、`evaluator_version`、`dataset_revision`、`dataset_content_digest`、
   `grader_versions`、`grader_results`、`runtime_config_digest`、`execution_environment`、`case_results`、
   `aggregate_scores`、`evaluation_outcome`、`verification_level`、`report_id`、`execution_id`、`content_digest`；
-  报告成功持久化后不可变，重复运行不合并身份；`content_digest` 使用统一 canonical digest convention，计算输入排除自身。
+  报告成功持久化后不可变，重复运行不合并身份；`content_digest` 使用 RFC 8785 canonical JSON 字节并在计算输入中排除自身；
+  非有限数字必须在摘要计算前拒绝。
 - fail-closed 结果语义：`pass` 表示全部 required grader 满足要求；`fail` 表示至少一个 required grader 确认违例；
   `inconclusive` 表示执行中断、必要证据缺失、环境不满足或 required grader 不完整/不可信，Release Gate 必须视为未通过。
   required grader 集合由版本化 evaluator manifest 固定；空 required 集合属于 manifest 校验失败，不生成报告；
@@ -2813,8 +2814,8 @@ Phase 24 不得在 Phase 23 验收前验收；不得创建第二个外部副作�
 - L0 grader 能发现权限拒绝、非法状态转换、缺失账本记录和 replay 尝试，并产生 `fail`。
 - L1 grader 能发现公共 HTTP、FSM、存储或 Adapter 契约违例，并产生 `fail`。
 - 执行中断、必要证据缺失或环境不满足产生 `inconclusive`；把 `inconclusive` 当作通过的 Release Gate 测试必须失败。
-- 相同 commit 与 dataset revision 的两次运行产生不同 `report_id` / `execution_id`；`content_digest` 覆盖 normalized
-  payload 并能发现篡改。
+- 相同 commit 与 dataset revision 的两次运行产生不同 `report_id` / `execution_id`；`content_digest` 覆盖按 RFC 8785
+  canonicalization 的 payload 并能发现篡改；非整数数字、负零和指数形式遵循 RFC 8785 唯一表示，`NaN` 与 `Infinity` 被拒绝。
 - 已持久化报告不被后续运行修改；修正产生引用旧 `report_id` 的新报告。
 - 包含 raw prompt、raw model output、凭据、token 或敏感路径的报告持久化失败；数据集校验执行同一规则。
 - 每份报告只有一个合法验证层级标签；摘要不得升级 `contract`、`library`、`production wiring` 或 `real integration`。

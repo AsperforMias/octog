@@ -122,19 +122,24 @@ credentials.
 
 ## Canonical digest convention
 
-Dataset and report `content_digest` values use one convention. The digest input is UTF-8 canonical
-JSON with the `content_digest` field excluded from the payload being hashed. Canonical JSON
-serializes:
+Dataset and report `content_digest` values use one convention. The digest input is UTF-8 encoded
+output of [RFC 8785 (JSON Canonicalization Scheme, JCS)](https://www.rfc-editor.org/rfc/rfc8785),
+with the `content_digest` field excluded from the payload before canonicalization. The digest is
+SHA-256 over those canonical bytes.
 
-- object keys recursively in ascending Unicode code-point order;
-- no insignificant whitespace;
-- integers without a fractional part or exponent;
-- arrays in their existing order;
-- strings with JSON escaping and no key aliasing;
-- `null`, booleans, and numbers using their JSON literal forms.
+Implementations must follow RFC 8785 rather than a provider-specific JSON serializer, including its
+recursive object-key ordering, string serialization, and number serialization. In particular,
+non-integer numbers use RFC 8785 section 3.2.2.3 (the ECMAScript `Number.prototype.toString`
+serialization based on IEEE 754 binary64): a finite number has one shortest round-trip
+representation, exponent forms follow the specified threshold, and negative zero serializes as
+`0`. Values outside the RFC 8785 data model, including non-finite numbers such as `NaN` or
+`Infinity`, must be rejected before digest computation rather than serialized by an
+implementation-defined extension.
 
-Every nested object follows the same rules. Implementations must not hash a provider-specific
-serialization, filesystem metadata, or a payload containing the digest being computed.
+Dataset and report validation must preserve the expected numeric domain of each field. A producer
+must not substitute a numerically equal but differently typed representation to obtain a different
+canonical form. Implementations must not hash filesystem metadata or a payload containing the
+digest being computed.
 
 ## Evidence report schema
 
@@ -152,6 +157,7 @@ Every run writes one immutable report with:
 - `case_results`
 - `aggregate_scores`
 - `evaluation_outcome`
+- `verification_level`
 - `report_id`, `execution_id`, `content_digest`
 
 `dataset_version` and `grader_version` values must resolve uniquely to executed content; mutable

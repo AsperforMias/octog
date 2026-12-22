@@ -103,17 +103,18 @@ Grader 不得修改 workspace、调用外部系统、产生副作用或读取凭
 
 ## Canonical digest convention
 
-数据集与报告的 `content_digest` 使用同一约定。摘要输入是 UTF-8 canonical JSON，并从被哈希 payload 中排除
-`content_digest` 字段。Canonical JSON 规则为：
+数据集与报告的 `content_digest` 使用同一约定。摘要输入是
+[RFC 8785（JSON Canonicalization Scheme，JCS）](https://www.rfc-editor.org/rfc/rfc8785) 输出的 UTF-8 字节；在
+canonicalization 之前从 payload 中排除 `content_digest` 字段。摘要是对这些 canonical 字节计算的 SHA-256。
 
-- object key 递归按 Unicode code point 升序排序；
-- 无无意义空白；
-- 整数不带小数部分或指数；
-- array 保持现有顺序；
-- string 使用 JSON escaping，且不存在 key 别名；
-- `null`、boolean 和 number 使用 JSON 字面形式。
+实现必须遵循 RFC 8785，而不是 provider-specific JSON serializer，包括其递归 object key 排序、string 序列化和 number
+序列化。特别是，非整数数字使用 RFC 8785 section 3.2.2.3（基于 IEEE 754 binary64 的 ECMAScript
+`Number.prototype.toString` 序列化）：有限数字只有一种最短 round-trip 表示，指数形式遵循规定的阈值，负零序列化为
+`0`。超出 RFC 8785 数据模型的值（包括 `NaN` 或 `Infinity` 等非有限数字）必须在摘要计算前拒绝，不能由实现自定义
+扩展序列化。
 
-每个嵌套对象适用同一规则。实现不得哈希 provider-specific 序列化、文件系统元数据，或包含正在计算的 digest 的 payload。
+数据集与报告校验必须保留每个字段预期的数值域。生产者不得把数值相等但类型不同的表示替换进来以获得不同的 canonical
+形式。实现不得哈希文件系统元数据，或包含正在计算的 digest 的 payload。
 
 ## Evidence report schema
 
@@ -131,6 +132,7 @@ Grader 不得修改 workspace、调用外部系统、产生副作用或读取凭
 - `case_results`
 - `aggregate_scores`
 - `evaluation_outcome`
+- `verification_level`
 - `report_id`、`execution_id`、`content_digest`
 
 `dataset_version` 和 `grader_version` 必须能唯一解析到实际执行内容；仅凭可变标签不构成证据。`commit_sha`、dataset 和
