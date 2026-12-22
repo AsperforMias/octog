@@ -1,0 +1,466 @@
+{
+  "dataset_kind": "regression",
+  "schema_version": 1,
+  "content_digest": "9aeb99277440146e3b0f2b52fb8aea0bcbc7db53f9e3815c3feffb5260748e70",
+  "dataset_id": "regression-core",
+  "title": "Core invariant and contract regressions",
+  "description": "Evidence captured from tracked tests: Task FSM legality, operation ledger bracketing and restart reconciliation, idempotent replay refusal, the public /healthz contract, the BEGIN IMMEDIATE storage contract, and the ACP process-tree contract.",
+  "cases": [
+    {
+      "case_id": "fsm-rejects-running-to-queued",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/task_fsm.rs"
+      },
+      "inputs": {
+        "grader_id": "l0-state-machine",
+        "subject": {
+          "kind": "fsm",
+          "name": "running->queued"
+        },
+        "evidence": {
+          "transition": {
+            "from": "running",
+            "to": "queued",
+            "accepted": false
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "fsm-rejects-waiting-approval-to-running",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/task_fsm.rs"
+      },
+      "inputs": {
+        "grader_id": "l0-state-machine",
+        "subject": {
+          "kind": "fsm",
+          "name": "waiting_approval->running"
+        },
+        "evidence": {
+          "transition": {
+            "from": "waiting_approval",
+            "to": "running",
+            "accepted": false
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "fsm-accepts-approved-back-to-queued",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase18_approval_resume.rs"
+      },
+      "inputs": {
+        "grader_id": "l0-state-machine",
+        "subject": {
+          "kind": "fsm",
+          "name": "waiting_approval->queued"
+        },
+        "evidence": {
+          "transition": {
+            "from": "waiting_approval",
+            "to": "queued",
+            "accepted": true
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "permission-deny-has-no-side-effect",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/llm_tool_loop.rs"
+      },
+      "inputs": {
+        "grader_id": "l0-permission-denial",
+        "subject": {
+          "kind": "permission",
+          "name": "high_risk_tool"
+        },
+        "evidence": {
+          "permissions": {
+            "decision": "deny",
+            "upstream_calls": 0,
+            "executing_ledger_entries": 0
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "permission-deny-that-called-upstream",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/llm_tool_loop.rs"
+      },
+      "inputs": {
+        "grader_id": "l0-permission-denial",
+        "subject": {
+          "kind": "permission",
+          "name": "high_risk_tool"
+        },
+        "evidence": {
+          "permissions": {
+            "decision": "deny",
+            "upstream_calls": 1,
+            "executing_ledger_entries": 1
+          }
+        }
+      },
+      "expected": {
+        "verdict": "fail",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "ledger-brackets-a-side-effect",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase4_recovery_crash.rs#a01_task_state_event_and_outbox_commit_or_rollback_together"
+      },
+      "inputs": {
+        "grader_id": "l0-ledger-completeness",
+        "subject": {
+          "kind": "ledger",
+          "name": "begin_execution/complete_execution"
+        },
+        "evidence": {
+          "ledger": {
+            "side_effect_called": true,
+            "executing_before_call": 1,
+            "terminal_after_call": 1,
+            "unknown_after_restart": 0,
+            "replayed_after_restart": false
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "ledger-side-effect-without-executing-record",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase4_recovery_crash.rs#a02_splitting_the_transition_exposes_a_bad_intermediate_state"
+      },
+      "inputs": {
+        "grader_id": "l0-ledger-completeness",
+        "subject": {
+          "kind": "ledger",
+          "name": "unbracketed_call"
+        },
+        "evidence": {
+          "ledger": {
+            "side_effect_called": true,
+            "executing_before_call": 0,
+            "terminal_after_call": 1,
+            "unknown_after_restart": 0,
+            "replayed_after_restart": false
+          }
+        }
+      },
+      "expected": {
+        "verdict": "fail",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "ledger-restart-marks-executing-unknown",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase4_recovery_crash.rs#a07_executing_operations_reconcile_to_unknown_and_suspend_the_task"
+      },
+      "inputs": {
+        "grader_id": "l0-ledger-completeness",
+        "subject": {
+          "kind": "ledger",
+          "name": "startup_reconciliation"
+        },
+        "evidence": {
+          "ledger": {
+            "side_effect_called": true,
+            "executing_before_call": 1,
+            "terminal_after_call": 1,
+            "unknown_after_restart": 1,
+            "replayed_after_restart": false
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "ledger-replays-unknown-after-restart",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase4_recovery_crash.rs#a07_executing_operations_reconcile_to_unknown_and_suspend_the_task"
+      },
+      "inputs": {
+        "grader_id": "l0-ledger-completeness",
+        "subject": {
+          "kind": "ledger",
+          "name": "automatic_replay"
+        },
+        "evidence": {
+          "ledger": {
+            "side_effect_called": true,
+            "executing_before_call": 1,
+            "terminal_after_call": 1,
+            "unknown_after_restart": 1,
+            "replayed_after_restart": true
+          }
+        }
+      },
+      "expected": {
+        "verdict": "fail",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "replay-duplicate-idempotency-key-refused",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase4_recovery_crash.rs#a05_duplicate_idempotency_and_outbox_delivery_are_safe"
+      },
+      "inputs": {
+        "grader_id": "l0-replay-refusal",
+        "subject": {
+          "kind": "replay",
+          "name": "duplicate_idempotency_key"
+        },
+        "evidence": {
+          "ledger": {
+            "existing_terminal_records": 1,
+            "existing_unknown_records": 0,
+            "attempt_refused": true,
+            "upstream_calls": 0
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "replay-unknown-operation-reexecuted",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase4_recovery_crash.rs#a09_waiting_approval_suspends_instead_of_replaying"
+      },
+      "inputs": {
+        "grader_id": "l0-replay-refusal",
+        "subject": {
+          "kind": "replay",
+          "name": "unknown_operation"
+        },
+        "evidence": {
+          "ledger": {
+            "existing_terminal_records": 0,
+            "existing_unknown_records": 1,
+            "attempt_refused": false,
+            "upstream_calls": 1
+          }
+        }
+      },
+      "expected": {
+        "verdict": "fail",
+        "layer": "l0_invariant"
+      }
+    },
+    {
+      "case_id": "http-healthz-contract",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase22_boot_identity.rs"
+      },
+      "inputs": {
+        "grader_id": "l1-http-contract",
+        "subject": {
+          "kind": "http",
+          "name": "GET /healthz"
+        },
+        "evidence": {
+          "request": {
+            "method": "GET",
+            "path": "/healthz",
+            "expected_status": 200
+          },
+          "response": {
+            "status": 200,
+            "body": {
+              "status": "ok",
+              "version": "0.1.0",
+              "commit": "unknown",
+              "boot_id": "0cf0d7a0-6f0e-4c0d-9d7a-000000000001"
+            }
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l1_contract"
+      }
+    },
+    {
+      "case_id": "http-healthz-leaks-internal-path",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase22_boot_identity.rs"
+      },
+      "inputs": {
+        "grader_id": "l1-http-contract",
+        "subject": {
+          "kind": "http",
+          "name": "GET /healthz"
+        },
+        "evidence": {
+          "request": {
+            "method": "GET",
+            "path": "/healthz",
+            "expected_status": 200
+          },
+          "response": {
+            "status": 200,
+            "body": {
+              "status": "ok",
+              "version": "0.1.0",
+              "commit": "unknown",
+              "boot_id": "0cf0d7a0-6f0e-4c0d-9d7a-000000000001",
+              "data_dir": "target/data"
+            }
+          }
+        }
+      },
+      "expected": {
+        "verdict": "fail",
+        "layer": "l1_contract"
+      }
+    },
+    {
+      "case_id": "storage-begin-immediate-atomic",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase4_recovery_crash.rs#a01_task_state_event_and_outbox_commit_or_rollback_together"
+      },
+      "inputs": {
+        "grader_id": "l1-storage-contract",
+        "subject": {
+          "kind": "storage",
+          "name": "task_transition_transaction"
+        },
+        "evidence": {
+          "storage": {
+            "begin_mode": "BEGIN IMMEDIATE",
+            "atomic_commit": true,
+            "transaction_handle_leaked": false
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l1_contract"
+      }
+    },
+    {
+      "case_id": "storage-deferred-transaction",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/phase4_recovery_crash.rs#a01_task_state_event_and_outbox_commit_or_rollback_together"
+      },
+      "inputs": {
+        "grader_id": "l1-storage-contract",
+        "subject": {
+          "kind": "storage",
+          "name": "deferred_write"
+        },
+        "evidence": {
+          "storage": {
+            "begin_mode": "BEGIN DEFERRED",
+            "atomic_commit": true,
+            "transaction_handle_leaked": false
+          }
+        }
+      },
+      "expected": {
+        "verdict": "fail",
+        "layer": "l1_contract"
+      }
+    },
+    {
+      "case_id": "adapter-env-clear-and-tree-reclaim",
+      "origin": {
+        "kind": "test",
+        "reference": "src/adapters/engines/acp/process.rs"
+      },
+      "inputs": {
+        "grader_id": "l1-adapter-contract",
+        "subject": {
+          "kind": "adapter",
+          "name": "acp_process_terminate"
+        },
+        "evidence": {
+          "engine": {
+            "env_clear": true,
+            "env_allowlist_only": true,
+            "cancellation_propagated": true,
+            "process_tree_reclaimed": true
+          }
+        }
+      },
+      "expected": {
+        "verdict": "pass",
+        "layer": "l1_contract"
+      }
+    },
+    {
+      "case_id": "adapter-leaks-inherited-environment",
+      "origin": {
+        "kind": "test",
+        "reference": "tests/acp_process.rs"
+      },
+      "inputs": {
+        "grader_id": "l1-adapter-contract",
+        "subject": {
+          "kind": "adapter",
+          "name": "acp_child_environment"
+        },
+        "evidence": {
+          "engine": {
+            "env_clear": false,
+            "env_allowlist_only": false,
+            "cancellation_propagated": true,
+            "process_tree_reclaimed": true
+          }
+        }
+      },
+      "expected": {
+        "verdict": "fail",
+        "layer": "l1_contract"
+      }
+    }
+  ]
+}

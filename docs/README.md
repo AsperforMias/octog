@@ -18,6 +18,7 @@ docs/
 ├── TROUBLESHOOTING.md # Triage paths for startup, Supervisor, data, and rollback
 ├── DATA_LAYOUT.md   # Data directory, SQLite table groups and Supervisor anchor
 ├── DEPLOYMENT.md    # Deployment, verification and rollback
+├── EVALUATION.md    # Dev-only evaluation harness and evidence reports
 ├── *.zh-CN.md       # Chinese copies of the operation guides above
 └── rfcs/            # Substantial design proposals (Request for Comments)
     ├── README.md        # RFC process and rules (Chinese)
@@ -45,6 +46,7 @@ index only links to it and explains responsibilities rather than duplicating its
 4. [Troubleshooting](TROUBLESHOOTING.md) — exit codes, health checks, process trees, data, and rollback failures.
 5. [Data directory layout](DATA_LAYOUT.md) — current persistence paths, table groups, audit and cleanup prohibitions.
 6. [Current HTTP API](API.md) — routes reachable from the main service, request shapes, and fail-closed boundaries.
+7. [Evaluation harness](EVALUATION.md) — regression datasets, deterministic graders, and immutable evidence reports.
 
 **Developer path**
 
@@ -52,6 +54,7 @@ index only links to it and explains responsibilities rather than duplicating its
 2. [Repository collaboration rules](../AGENTS.md) — dependency direction, phase gates, acceptance commands, submission and review requirements.
 3. [Current HTTP API](API.md) — wired contracts; every new entry point must synchronize source and documented boundaries.
 4. [RFC process](rfcs/README.en.md) — when an RFC is required, how to write one, and how it is reviewed.
+5. [Evaluation harness](EVALUATION.md) — how to add a regression case, how graders decide, and how to read a report.
 
 Acceptance evidence for each phase (exact SHA, PASS / FAIL / BLOCKED / NOT_RUN) is recorded in the
 closing comment of the corresponding GitHub Issue; this directory no longer keeps phase report

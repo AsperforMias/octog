@@ -17,6 +17,7 @@ docs/
 ├── TROUBLESHOOTING.md # 启动、Supervisor、数据与回滚的排查路径（英文版）
 ├── DATA_LAYOUT.md   # 数据目录、SQLite 表组与 Supervisor 锚点（英文版）
 ├── DEPLOYMENT.md    # 部署、验证与回滚（英文版）
+├── EVALUATION.md    # dev-only 评估 harness 与证据报告（英文版）
 ├── *.zh-CN.md       # 上述运维文档的中文版
 └── rfcs/            # 重大设计提案（Request for Comments）
     ├── README.md        # RFC 流程与规则
@@ -43,6 +44,7 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/octog/oc
 4. [故障排查](TROUBLESHOOTING.zh-CN.md) —— 退出码、健康检查、进程树、数据与回滚失败。
 5. [数据目录布局](DATA_LAYOUT.zh-CN.md) —— 当前持久化路径、表组、审计与禁止清理项。
 6. [当前 HTTP API](API.zh-CN.md) —— 主服务可达路由、请求形态与 fail-closed 边界。
+7. [评估 harness](EVALUATION.zh-CN.md) —— 回归数据集、确定性 grader 与不可变证据报告。
 
 **Developer path**
 
@@ -50,6 +52,7 @@ RFC 编号与提交它的 PR 编号一致（[`0012`](https://github.com/octog/oc
 2. [仓库协作规则](../AGENTS.md) —— 依赖方向、阶段门禁、验收命令、提交与评审要求。
 3. [当前 HTTP API](API.zh-CN.md) —— 已装配契约；新增入口必须同步源码与文档边界。
 4. [RFC 流程](rfcs/README.md) —— 什么时候需要写 RFC、怎么写、怎么评审。
+5. [评估 harness](EVALUATION.zh-CN.md) —— 如何新增回归 case、grader 如何判定、如何读报告。
 
 各阶段的验收证据（精确 SHA、PASS / FAIL / BLOCKED / NOT_RUN）记录在对应 GitHub Issue 的关闭评论中，
 本目录不再保留阶段报告文件。

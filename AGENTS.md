@@ -31,6 +31,7 @@ Spec §3.1 defines the target structure; files for phases not yet started are no
 - `crates/octog-supervisor/`: independent product crate (RFC 0269), isolated from the business runtime; `crates/` only holds such isolated product crates.
 - `tools/archcheck/`: architecture gate crate (binary `octog-archcheck`), delivered in Phase 0, enforcing the dependency directions in §3.2 and Ports purity in §4.6; the scan scope is the root package (root `Cargo.toml` declares `[package]`) plus every product crate under `crates/` (discovered by directory, so new crates are included automatically); recorded fixtures and negative controls are in `tools/archcheck/tests/`, with sources listed in `tools/archcheck/FIXTURES.md`. Tool crates are not product crates and must not be referenced by `crates/`.
 - `tests/`: cross-component acceptance tests. Runtime data directories are created by the application at startup and are not committed.
+- `tools/octog-eval/`: dev-only evaluation harness (binary `octog-eval`, RFC 0015 / Phase 24). It runs versioned regression datasets under `tools/octog-eval/datasets/` through deterministic L0/L1 graders and writes immutable evidence reports to `target/octog-eval/reports/`; it has no production interface, never grants release approval, and is a tool crate outside the product dependency allowlist. See `docs/EVALUATION.md`.
 
 ## Architecture invariants
 
