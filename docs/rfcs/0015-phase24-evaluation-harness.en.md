@@ -91,20 +91,22 @@ the delivery order before Phase 23 completes its own gate.
 
 ## Dataset schema
 
-Datasets live under `tools/octog-eval/datasets/` and are versioned by Git. A dataset directory has
-an immutable manifest with semantic content only:
+Datasets live under `tools/octog-eval/datasets/` and are versioned by Git. Each dataset is one
+immutable manifest file named `dataset.json`; cases are embedded in that file, not stored as
+separate case files or referenced by path. This is the only supported layout in this phase. The
+manifest contains semantic content only:
 
 - `dataset_kind`: `regression` (Golden / Held-out are rejected in this phase).
 - `schema_version`: integer, currently `1`; unknown fields and unknown kinds fail validation.
 - `content_digest`: SHA-256 over the canonical JSON serialization of the manifest and case list,
   excluding `content_digest` from its own input.
-- `cases`: the ordered case list, each with `case_id`, `origin`, `inputs`, and `expected`.
+- `cases`: the ordered embedded case list, each with `case_id`, `origin`, `inputs`, and `expected`.
 
 `dataset_revision` is not a manifest field. A manifest cannot contain the SHA of the commit that
 contains that manifest without a circular dependency. Instead, the harness resolves
 `dataset_revision` at run time from the containing Git checkout or an explicit argument, verifies
-that the resolved commit exists and tracks manifest and case files byte-identical to the files
-being executed, and records the resolved value in the Evidence Report.
+that the resolved commit exists and tracks `dataset.json` byte-identical to the manifest being
+executed, and records the resolved value in the Evidence Report.
 
 `case_id` is unique within the dataset. `origin` must reference an existing tracked test,
 issue, PR, RFC, or commit. Inputs and expectations must not contain raw prompts, raw model output,
@@ -114,8 +116,13 @@ an artifact safe.
 Content identity and Git identity are therefore distinct: `content_digest` identifies semantic
 content, while `dataset_revision` identifies the Git commit supplied by the run. Digest mismatch,
 a missing or ambiguous revision, an untracked or modified dataset, or a revision whose tracked
-dataset content differs from the executed content all fail validation before an evaluation run
+`dataset.json` differs from the executed manifest all fail validation before an evaluation run
 starts.
+
+The dataset digest payload is the complete parsed `dataset.json` object after removing
+`content_digest`, with its embedded `cases` array in encoded order. Case file paths, filesystem
+metadata, source JSON formatting, and source object-key ordering are not digest input. There is no
+separate case-file set to verify.
 
 ## Grader interface
 
@@ -135,8 +142,9 @@ credentials.
 
 Dataset and report `content_digest` values use one convention. The digest input is UTF-8 encoded
 output of [RFC 8785 (JSON Canonicalization Scheme, JCS)](https://www.rfc-editor.org/rfc/rfc8785),
-with `content_digest` excluded from the payload before canonicalization. The digest is SHA-256
-over those canonical bytes.
+with `content_digest` excluded from the payload before canonicalization. The dataset payload is
+the complete parsed `dataset.json` object with its embedded `cases` array; the report payload is
+the normalized report object. The digest is SHA-256 over those canonical bytes.
 
 Implementations must follow RFC 8785 rather than a provider-specific JSON serializer, including its
 recursive object-key ordering, string serialization, and number serialization. In particular,
@@ -197,6 +205,13 @@ missing, duplicate, unloadable, or untrusted required grader makes the run `inco
 validation rejects an empty required set before a run starts; this configuration failure produces
 no report or `execution_id`. A `pass` requires every required grader to have run and produced a
 trusted `pass`; optional graders may record additional findings without changing this rule.
+
+Outcome precedence is deterministic when required grader results are mixed. If any required grader
+is missing, duplicate, unloadable, untrusted, `not_run`, or `inconclusive`, the run is
+`inconclusive`, even when another required grader reports `fail`. Otherwise, if every required
+grader is trusted and at least one reports `fail`, the run is `fail`. Otherwise, every required
+grader must report `pass` for the run to be `pass`. Optional grader results never change these
+rules.
 
 Retention rules:
 
@@ -265,11 +280,12 @@ and records exact-SHA evidence in the closing comment of its tracking issue.
 # Test matrix
 
 - **T1**: a dataset with an unknown kind, unknown field, duplicate `case_id`, missing origin, or
-  failed sanitization is rejected with the exact path. A canonical-digest vector proves that
-  dataset `content_digest` excludes itself. A manifest containing `dataset_revision` is rejected.
-  A missing or ambiguous `dataset_revision`, an untracked or modified dataset, or a resolved commit
-  whose tracked dataset content differs from the executed content fails validation before a run
-  starts.
+  failed sanitization is rejected with the exact path. Separate case files and case path references
+  are rejected. A canonical-digest vector proves that dataset `content_digest` excludes itself and
+  covers the embedded `cases` array in encoded order while ignoring source JSON formatting. A
+  manifest containing `dataset_revision` is rejected. A missing or ambiguous `dataset_revision`, an
+  untracked or modified dataset, or a resolved commit whose tracked `dataset.json` differs from the
+  executed manifest fails validation before a run starts.
 - **T2**: Golden and Held-out dataset kinds are rejected in this phase.
 - **T3**: an L0 grader detects permission denial, an illegal state transition, a missing ledger
   record, and a replay attempt; each violation yields `fail`.
@@ -277,6 +293,9 @@ and records exact-SHA evidence in the closing comment of its tracking issue.
   yields `fail`.
 - **T5**: interrupted execution, missing required evidence, and an unsatisfied environment produce
   `inconclusive`; a Release Gate treating `inconclusive` as passing fails the gate test.
+- **T5a**: when one required grader returns `fail` and another required grader is missing,
+  unloadable, untrusted, `not_run`, or `inconclusive`, the run is `inconclusive`; when all required
+  graders are trusted and one returns `fail`, the run is `fail`.
 - **T9**: an empty required set fails manifest validation without a report or `execution_id`; a
   missing, duplicate, unloadable, or untrusted required grader after validation produces
   `inconclusive`; every report records the complete grader list and required state.

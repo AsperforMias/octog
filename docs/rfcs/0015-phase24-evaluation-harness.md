@@ -77,24 +77,28 @@ RFC 0006 已定义 Phase 23 契约，但 Phase 23 未实现也未验收；根 `C
 
 ## Dataset schema
 
-数据集位于 `tools/octog-eval/datasets/`，用 Git 版本化。数据集目录包含只有语义内容的不可变 manifest：
+数据集位于 `tools/octog-eval/datasets/`，用 Git 版本化。每个数据集是一个名为 `dataset.json` 的不可变 manifest 文件；
+case 内嵌在该文件中，不保存为独立 case 文件，也不通过路径引用。这是本阶段唯一支持的布局。manifest 只包含语义内容：
 
 - `dataset_kind`：`regression`（本阶段拒绝 Golden / Held-out）。
 - `schema_version`：整数，当前为 `1`；未知字段和未知 kind 一律校验失败。
 - `content_digest`：manifest 与 case 列表的 Canonical JSON 序列化的 SHA-256；计算输入排除 `content_digest` 字段本身。
-- `cases`：有序 case 列表，每项包含 `case_id`、`origin`、`inputs`、`expected`。
+- `cases`：有序内嵌 case 列表，每项包含 `case_id`、`origin`、`inputs`、`expected`。
 
 `dataset_revision` 不是 manifest 字段。manifest 无法在不产生循环依赖的情况下包含容纳自身的 commit SHA。因此，Harness 在
-运行时从所在 Git checkout 或显式参数解析 `dataset_revision`，验证解析出的 commit 存在，且其跟踪的 manifest 与 case
-文件与实际执行文件逐字节一致，并把解析结果记录到 Evidence Report。
+运行时从所在 Git checkout 或显式参数解析 `dataset_revision`，验证解析出的 commit 存在，且其跟踪的 `dataset.json`
+与实际执行的 manifest 逐字节一致，并把解析结果记录到 Evidence Report。
 
 `case_id` 在同一 dataset 内唯一。`origin` 必须引用存在的受跟踪 test、issue、PR、RFC 或 commit。inputs 与
 expectations 不得包含 raw prompt、raw model output、凭据、token 或敏感路径；无法证明 artifact 安全时，脱敏校验
 fail-closed。
 
 因此内容身份与 Git 身份相互独立：`content_digest` 标识语义内容，`dataset_revision` 标识本次运行提供的 Git commit。
-摘要不匹配、revision 缺失或歧义、数据集未跟踪或已修改，或解析 commit 所跟踪的数据集内容与执行内容不一致，都在评估
-运行开始前校验失败。
+摘要不匹配、revision 缺失或歧义、数据集未跟踪或已修改，或解析 commit 所跟踪的 `dataset.json` 与执行 manifest 不一致，
+都在评估开始前校验失败。
+
+数据集摘要 payload 是移除 `content_digest` 后完整解析的 `dataset.json` 对象，其中内嵌 `cases` array 保持编码顺序。
+case 文件路径、文件系统元数据、源 JSON 格式以及源 object key 顺序都不是摘要输入。不存在独立 case 文件集合需要校验。
 
 ## Grader interface
 
@@ -112,7 +116,8 @@ Grader 不得修改 workspace、调用外部系统、产生副作用或读取凭
 
 数据集与报告的 `content_digest` 使用同一约定。摘要输入是
 [RFC 8785（JSON Canonicalization Scheme，JCS）](https://www.rfc-editor.org/rfc/rfc8785) 输出的 UTF-8 字节；在
-canonicalization 之前从 payload 中排除 `content_digest`。摘要是对这些 canonical 字节计算的 SHA-256。
+canonicalization 之前从 payload 中排除 `content_digest`。dataset payload 是完整解析且内嵌 `cases` array 的
+`dataset.json` 对象；report payload 是 normalized report 对象。摘要是对这些 canonical 字节计算的 SHA-256。
 
 实现必须遵循 RFC 8785，而不是 provider-specific JSON serializer，包括其递归 object key 排序、string 序列化和 number
 序列化。特别是，非整数数字使用 RFC 8785 section 3.2.2.3（基于 IEEE 754 binary64 的 ECMAScript
@@ -162,6 +167,11 @@ required grader 集合由版本化 evaluator manifest 固定，其 content diges
 运行中完整加载 required 集合且每个 grader 恰好一次。缺失、重复、无法加载或不可信的 required grader 使运行变为
 `inconclusive`。Manifest 校验在运行开始前拒绝空 required 集合；该配置失败不生成报告或 `execution_id`。`pass` 要求所有 required grader 已运行且产生可信 `pass`；optional grader 可以
 补充发现，但不改变该规则。
+
+required grader 结果混合时，结论优先级是确定性的。只要任一 required grader 缺失、重复、无法加载、不可信、`not_run` 或
+`inconclusive`，运行即为 `inconclusive`，即使另一个 required grader 返回 `fail`。否则，若所有 required grader 都可信且
+至少一个返回 `fail`，运行即为 `fail`。其余情况下，只有所有 required grader 都返回 `pass`，运行才是 `pass`。
+optional grader 结果不改变上述规则。
 
 保留规则：
 
@@ -217,13 +227,16 @@ Release Gate 必须把 `inconclusive` 视为未通过。评估不从缺失或不
 
 # Test matrix
 
-- **T1**：数据集出现未知 kind、未知字段、重复 `case_id`、缺失 origin 或脱敏失败时，按精确路径拒绝。canonical digest
-  向量证明 dataset `content_digest` 排除自身。包含 `dataset_revision` 的 manifest 被拒绝。`dataset_revision` 缺失或
-  歧义、数据集未跟踪或已修改，或解析 commit 跟踪的数据集内容与执行内容不一致时，在运行开始前校验失败。
+- **T1**：数据集出现未知 kind、未知字段、重复 `case_id`、缺失 origin 或脱敏失败时，按精确路径拒绝。独立 case 文件和
+  case 路径引用被拒绝。canonical digest 向量证明 dataset `content_digest` 排除自身，按编码顺序覆盖内嵌 `cases` array，
+  并忽略源 JSON 格式。包含 `dataset_revision` 的 manifest 被拒绝。`dataset_revision` 缺失或歧义、数据集未跟踪或
+  已修改，或解析 commit 跟踪的 `dataset.json` 与执行 manifest 不一致时，在运行开始前校验失败。
 - **T2**：本阶段拒绝 Golden 与 Held-out dataset kind。
 - **T3**：L0 grader 能发现权限拒绝、非法状态转换、缺失账本记录和 replay 尝试；每项违规产生 `fail`。
 - **T4**：L1 grader 能发现公共 HTTP、FSM、存储或 Adapter 契约违例并产生 `fail`。
 - **T5**：执行中断、必要证据缺失和环境不满足产生 `inconclusive`；把 `inconclusive` 当作通过的 Release Gate 测试必须失败。
+- **T5a**：一个 required grader 返回 `fail`，另一个 required grader 缺失、无法加载、不可信、`not_run` 或
+  `inconclusive` 时，运行结果为 `inconclusive`；所有 required grader 都可信且其中一个返回 `fail` 时，运行结果为 `fail`。
 - **T9**：空 required 集合在 manifest 校验时失败，不生成报告或 `execution_id`；校验通过后 required grader 缺失、重复、
   无法加载或不可信产生 `inconclusive`；每份报告记录完整 grader 清单和 required 状态。
 - **T10**：显式取消的运行不持久化报告或 `execution_id`；启动后失败的运行持久化 `inconclusive`。

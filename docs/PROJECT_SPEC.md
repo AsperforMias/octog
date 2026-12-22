@@ -2442,10 +2442,12 @@ Phase 23 不得为无上游 ACP bridge 的 harness 手写协议，不得自动�
 
 - `tools/octog-eval` 工具 crate，位于产品依赖 allowlist 之外；无生产 Runtime 接口、生产评估状态、生产 migration、
   HTTP 入口、service/daemon/scheduler 或新运行模式。
-- Regression Dataset manifest：只允许 `regression` kind；`schema_version` 白名单校验；manifest 只保存数据集语义内容和
-  排除自身计算的 `content_digest`，不得包含 `dataset_revision`；每个 case 有唯一 `case_id` 和可验证 `origin`。
-  `dataset_revision` 由 Harness 在运行时从 Git checkout 或显式参数解析；校验时确认其 commit 存在，且其跟踪的 manifest
-  与 case 文件逐字节等于实际执行内容，最终解析值写入 Evidence Report。
+- Regression Dataset manifest：只允许 `regression` kind；每个数据集是单一 `dataset.json`，case 必须内嵌，独立 case
+  文件或路径引用非法；`schema_version` 白名单校验；manifest 只保存数据集语义内容和排除自身计算的 `content_digest`，
+  不得包含 `dataset_revision`；每个 case 有唯一 `case_id` 和可验证 `origin`。digest payload 是移除 `content_digest`
+  后完整解析的 manifest 对象，内嵌 `cases` array 保持编码顺序，源 JSON 格式和文件元数据不参与摘要。
+  `dataset_revision` 由 Harness 在运行时从 Git checkout 或显式参数解析；校验时确认其 commit 存在，且其跟踪的
+  `dataset.json` 逐字节等于实际执行 manifest，最终解析值写入 Evidence Report。
 - 确定性 grader：只允许 `l0_invariant`（权限拒绝、禁止副作用、状态机合法性、账本完整性、重启不确定性、replay 拒绝）
   与 `l1_contract`（HTTP、FSM、存储、Adapter 公共契约）两个层级；Golden、Held-out、LLM-as-a-judge 和自动优化不在本阶段。
 - Evidence Report：`repo`、`commit_sha`、`evaluator_version`、`dataset_revision`、`dataset_content_digest`、
@@ -2456,7 +2458,9 @@ Phase 23 不得为无上游 ACP bridge 的 harness 手写协议，不得自动�
 - fail-closed 结果语义：`pass` 表示全部 required grader 满足要求；`fail` 表示至少一个 required grader 确认违例；
   `inconclusive` 表示执行中断、必要证据缺失、环境不满足或 required grader 不完整/不可信，Release Gate 必须视为未通过。
   required grader 集合由版本化 evaluator manifest 固定；空 required 集合属于 manifest 校验失败，不生成报告；
-  报告记录完整 grader 清单与 required 状态。
+  报告记录完整 grader 清单与 required 状态。混合结果优先级：任一 required grader 缺失、重复、无法加载、不可信、
+  `not_run` 或 `inconclusive` 时结果为 `inconclusive`；否则任一可信 required grader 为 `fail` 时结果为 `fail`；
+  否则全部 required grader 为 `pass` 才得到 `pass`。
 - 唯一验证层级标签：`contract`、`library`、`production wiring`、`real integration`；报告文本与验收摘要不得升级该标签。
 - 敏感数据规则对数据集与报告同等生效：raw prompt、raw model output、凭据、token 和敏感路径必须在持久化前拒绝或移除；
   无法证明安全时 fail-closed。
