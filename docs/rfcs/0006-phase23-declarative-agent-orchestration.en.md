@@ -1,13 +1,13 @@
 ---
-title: "RFC RFCNUM: Phase 23 — Declarative Agents, Harness Plugins, MCP/Skills and Sub-session Orchestration"
+title: "RFC 0006: Phase 23 — Declarative Agents, Harness Plugins, MCP/Skills and Sub-session Orchestration"
 description: "Phase 23 proposal: declare an agent with a directory-level YAML file, model every sub-agent as a persisted child Task with parent/child lineage, dispatch it through the octog governance chain (permissions, ledger, tickets, worktrees, crash reconciliation), and accept against examples/polly changed only on whitelisted keys."
 ---
 
-English | [简体中文](0000-phase23-declarative-agent-orchestration.md)
+English | [简体中文](0006-phase23-declarative-agent-orchestration.md)
 
 - Proposal Name: `phase23_declarative_agent_orchestration`
 - Start Date: 2026-12-22
-- RFC PR: [octog/octog#RFCNUM](https://github.com/octog/octog/pull/RFCNUM)
+- RFC PR: [octog/octog#0006](https://github.com/octog/octog/pull/0006)
 - Design Discussion: [octog/octog/discussions/2](https://github.com/octog/octog/discussions/2)
 
 # Summary

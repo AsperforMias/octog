@@ -1,13 +1,13 @@
 ---
-title: "RFC RFCNUM: Phase 23 — 声明式 Agent、Harness Plugin、MCP/Skill 与子会话编排"
+title: "RFC 0006: Phase 23 — 声明式 Agent、Harness Plugin、MCP/Skill 与子会话编排"
 description: "Phase 23 提案：以目录级 YAML 声明 Agent，把每个子 agent 建模为带父子谱系的持久化子 Task，经 octog 治理链路（权限、账本、票据、Worktree、崩溃对账）派发，并以「只改授权键」的 examples/polly 作为验收目标。"
 ---
 
-简体中文 | [English](0000-phase23-declarative-agent-orchestration.en.md)
+简体中文 | [English](0006-phase23-declarative-agent-orchestration.en.md)
 
 - Proposal Name: `phase23_declarative_agent_orchestration`
 - Start Date: 2026-12-22
-- RFC PR: [octog/octog#RFCNUM](https://github.com/octog/octog/pull/RFCNUM)
+- RFC PR: [octog/octog#0006](https://github.com/octog/octog/pull/0006)
 - Design Discussion: [octog/octog/discussions/2](https://github.com/octog/octog/discussions/2)
 
 # Summary

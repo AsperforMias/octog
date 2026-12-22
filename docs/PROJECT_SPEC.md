@@ -18,7 +18,7 @@
 - Context、Memory 和 Worktree。
 - 生产装配完整性：规格声明为可运行的能力必须从唯一 Composition Root 接入服务生命周期，并有端到端可达性证据。
 - 可选的 Zero-Cost 外部信号感知、安静优先主动触达与受控能力进化；这些能力在 Phase 19～22 分阶段实现，默认关闭且不得绕过既有权限、审批和副作用账本。
-- 可选的声明式多 Agent 与子会话编排（Phase 23）：目录级 YAML 声明一个 Agent，每个子 agent 是带父子谱系的持久化子 Task；派发与工具调用必须经过既有权限、审批、一次性票据与副作用账本，崩溃后不自动重放（RFC RFCNUM）。
+- 可选的声明式多 Agent 与子会话编排（Phase 23）：目录级 YAML 声明一个 Agent，每个子 agent 是带父子谱系的持久化子 Task；派发与工具调用必须经过既有权限、审批、一次性票据与副作用账本，崩溃后不自动重放（RFC 0006）。
 
 设计原则：
 
@@ -136,7 +136,7 @@ Agent directory (YAML) -> AgentSpec -> Orchestrator -> child Tasks (lineage, own
 - Signal Watcher、Notification Policy 和 Evolution 分类只做确定性本地计算，不得为常驻轮询调用模型。
 - Notice Delivery 与任何进化执行都是外部副作用，必须复用 Operations Ledger；崩溃后无法确认结果时进入 `Unknown`，禁止自动重放。
 - Skill/Tool/Core 是能力变更等级，不替代 §14.1 的 Worktree/受限子进程隔离等级。
-- 子 Task 派发、`sys_*` 编排工具与外部 MCP 工具都是外部副作用，必须先经过 `PermissionHandler` 与 Operations Ledger；Agent 声明中任何关闭审批或沙箱的键在校验期拒绝（RFC RFCNUM）。
+- 子 Task 派发、`sys_*` 编排工具与外部 MCP 工具都是外部副作用，必须先经过 `PermissionHandler` 与 Operations Ledger；Agent 声明中任何关闭审批或沙箱的键在校验期拒绝（RFC 0006）。
 - Process Supervisor 与 Task Watchdog 是两个不同组件：前者监督服务进程启动与版本回退，后者只处理 Task 超时状态迁移。
 - 所有新增生产组件仍只能在 `bootstrap/composition_root.rs` 装配；“模块存在但主服务不可达”不得计为阶段交付完成。
 
@@ -935,7 +935,7 @@ Running
    |                |
    |                +-------> NeedsHumanCheck
    |
-   +-------> WaitingChildren   (Phase 23，RFC RFCNUM)
+   +-------> WaitingChildren   (Phase 23，RFC 0006)
    |                |
    |                +-------> Queued
    |                |
@@ -971,7 +971,7 @@ NeedsHumanCheck
 | Running | Failed | 执行失败 |
 | Created / Queued / Running / WaitingApproval | Cancelled | 用户取消且取消流程完成 |
 | Running / WaitingApproval | NeedsHumanCheck | 无法安全自动恢复或需要人工判断 |
-| Running | WaitingChildren | Phase 23：brain turn 结束且仍有非终态子 Task（RFC RFCNUM） |
+| Running | WaitingChildren | Phase 23：brain turn 结束且仍有非终态子 Task（RFC 0006） |
 | WaitingChildren | Queued | Phase 23：子 Task 终态事件合并唤醒、brain 确认或人工恢复 |
 | WaitingChildren | Completed | Phase 23：brain 确认完成且全部后代终态 |
 | WaitingChildren | Cancelled | Phase 23：用户取消，且取消已向全部非终态后代传播 |
@@ -981,7 +981,7 @@ NeedsHumanCheck
 
 所有非法状态转换必须由 `domain/task_fsm.rs` 拒绝。
 
-`WaitingChildren`（Phase 23，RFC RFCNUM）是父 Task 等待子 Task 的挂起态：进入时父 Attempt 已结束、资源锁已释放，
+`WaitingChildren`（Phase 23，RFC 0006）是父 Task 等待子 Task 的挂起态：进入时父 Attempt 已结束、资源锁已释放，
 唤醒后只能经 `Queued → Running` 由 Scheduler 重新获取锁并启动新 Attempt。子 Task 进入 `NeedsHumanCheck` 不是终态，
 不唤醒父 Task；同一批次多个子 Task 终态只合并为一次唤醒。
 
@@ -1028,7 +1028,7 @@ Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 - 进入 `NeedsHumanCheck` 后重新执行，属于新的 Attempt，而不是原 Attempt 的续跑。
 - Session 复用只允许发生在同一个 Attempt 内（Interactive Track 的会话池不受此约束，它没有 Task）。
   唯一例外是 Phase 23 子 Task 的命名续聊：新 Attempt 可经 ACP session resume 恢复上一 Attempt 的会话上下文；
-  上一 Attempt 的 Token、权限上下文与 fencing token 不随之迁移（RFC RFCNUM）。
+  上一 Attempt 的 Token、权限上下文与 fencing token 不随之迁移（RFC 0006）。
 
 Phase 4 随持久化引入 `attempts` 表与 Attempt 生命周期，并将审批、一次性票据与 Operations 账本
 对齐到 Attempt。Phase 3 及此前阶段的代码里**没有** Attempt 这一实体，状态机仍以 Task 为唯一主体。
@@ -1942,7 +1942,7 @@ Docker Sandbox Adapter；其他任何路径都不得装配或自动选择它。
 | Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
 | Controlled Evolution | 现有 Worktree / Docker Sandbox / approval contracts | Phase 21（Skill/Tool/Core；不新增依赖；Tool 经既有 Docker `Sandbox` Port 验证；默认不允许 Core 自动合并，不新增隐式代码修改权；契约见 RFC 0268） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
-| Declarative Agent Orchestration | `yaml_serde 0.10.7`（YAML 组织维护的 `serde_yaml` 维护分支） | Phase 23（仅用于 Adapter 解析 Agent 声明目录；重复键报错、未知 tag 保留，满足 fail-closed 校验；契约见 RFC RFCNUM） |
+| Declarative Agent Orchestration | `yaml_serde 0.10.7`（YAML 组织维护的 `serde_yaml` 维护分支） | Phase 23（仅用于 Adapter 解析 Agent 声明目录；重复键报错、未知 tag 保留，满足 fail-closed 校验；契约见 RFC 0006） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2412,7 +2412,7 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 ### Phase 23：Declarative Agents and Sub-session Orchestration
 
 目标：以目录级 YAML（`spec_version: 1`）声明 Agent，由 octog 作为编排者把工作派发给运行在 ACP harness 上的子 agent；
-每个子 agent 是带父子谱系的持久化子 Task，复用既有审批、锁、票据、账本与启动对账，崩溃后不自动重放。契约见 RFC RFCNUM。
+每个子 agent 是带父子谱系的持久化子 Task，复用既有审批、锁、票据、账本与启动对账，崩溃后不自动重放。契约见 RFC 0006。
 
 交付：
 
