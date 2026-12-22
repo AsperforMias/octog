@@ -27,7 +27,7 @@
 
 规格 §3.1 定义了目标结构，尚未进入的阶段不要求提前创建文件：
 
-- 根目录是**产品包 `octog`**（`Cargo.toml` 同时声明 `[package]` 与 `[workspace]`，`src/`、`tests/`、`migrations/`、`build.rs` 在根目录，RFC 0291），另保留**项目级元数据**（`README.md`、`README.en.md`、`LICENSE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`）；本文件与 `docs/PROJECT_SPEC.md` 构成「改代码前必读」的一层，不再维护独立的架构与实施计划文档。
+- 根目录是**产品包 `octog`**（`Cargo.toml` 同时声明 `[package]` 与 `[workspace]`，`src/`、`tests/`、`migrations/`、`build.rs` 在根目录，RFC 0291），另保留**项目级元数据**（`README.md`、`README.zh-CN.md`、`LICENSE`、`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`SECURITY.md`、`CONTRIBUTING.md`、`CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`rust-toolchain.toml`、`.gitignore`、`.gitattributes`）；本文件与 `docs/PROJECT_SPEC.md` 构成「改代码前必读」的一层，不再维护独立的架构与实施计划文档。
 - `docs/`：项目文档的默认存放位置。`docs/PROJECT_SPEC.md` 是规格（唯一需求事实源）；`docs/DEPLOYMENT.md` 是部署与回滚说明；`docs/rfcs/` 存放重大设计提案。
 - `src/`（根包 `octog`，库名同为 `octog`，二进制 `octog`）：内部按 `contracts/`、`kernel/`、`domain/`、`runtime/`、`adapters/`、`bootstrap/` 分层。Phase 0 落地 `contracts/`、`domain/`、`kernel/`、`bootstrap/`；Phase 1 已落地 `adapters/engines/{registry,router}.rs`、`adapters/engines/{acp,llm}/` 与 `bootstrap/composition_root.rs`；`runtime/` 随 Phase 3 出现。
 - `crates/octog-supervisor/`：独立产品 crate（RFC 0269），与业务 Runtime 隔离；`crates/` 只放这类需要隔离的产品 crate。
@@ -164,24 +164,26 @@ CI 另有一条 fail-closed 的 `Verify sqlx offline metadata` 检查：当根�
 
 ## 语言规则
 
-仓库里同时存在中文与英文文本，按位置区分，不要混用：
+仓库里同时存在中文与英文文本。对外默认使用英文，中文翻译并存，按位置区分，不要混用：
 
 | 位置 | 语言 | 同步要求 |
 | --- | --- | --- |
 | 代码（`src/**`、`tests/**`、`crates/**`、`tools/**`、`.github/**` 的脚本、配置与模板） | **英文** | — |
-| `README.md` / `README.en.md` | 中文 / 英文 | 两份内容同步 |
+| `README.md` / `README.zh-CN.md` | 英文 / 中文 | 两份内容同步 |
+| 运维与索引文档（`docs/README.md`、`docs/API.md`、`docs/CONFIGURATION.md`、`docs/DATA_LAYOUT.md`、`docs/DEPLOYMENT.md`、`docs/TROUBLESHOOTING.md`）与对应 `*.zh-CN.md` | 英文 / 中文 | 两份内容同步 |
 | `docs/rfcs/NNNN-*.md` / `NNNN-*.en.md` | 中文 / 英文 | 两份内容同步 |
-| PR 标题与正文、commit message | **英文** | — |
-| 其余文档（规格、架构、实施计划、根 `AGENTS.md` 与 `.github/workflows/AGENTS.md`、`CONTRIBUTING.md` 等） | 中文 | 对外可读 |
+| `docs/PROJECT_SPEC.md` | 中文（英文翻译另行提交） | 与实现及规格修订保持一致 |
+| Issue 标题与正文、PR 标题与正文、Discussion 主帖与评论、commit message | **英文** | 可附中文翻译，但不替代英文正文 |
+| 协作文档（根 `AGENTS.md`、`.github/workflows/AGENTS.md`、`CONTRIBUTING.md` 等） | 中文（现状） | 面向外部读者的结论需可被英文读者理解 |
 
 1. **代码一律英文**：标识符、行注释、文档注释（`//!`、`///`）、日志与错误文案、测试断言消息都用英文。源码里不写中文注释；需要中文解释时写到 `docs/` 或 PR 说明里。自查（POSIX / macOS / Git Bash 均可，不依赖 GNU `grep -P`，输出为空即通过）：
    `find crates tools .github -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.yml' \) -exec perl -CSD -ne 'print "$ARGV:$.:$_" if /\p{Han}/; close ARGV if eof' {} +`
    （`close ARGV if eof` 不能省：`$.` 在 `@ARGV` 各文件之间不自动归零，去掉后第二个文件起报的是累积行号。）
-2. **README 中英各一份**：`README.md` 为中文主版本，`README.en.md` 为英文版本。改一份必须在同一 PR 内改另一份，两份顶部都保留语言切换链接。
+2. **README 英文默认、中英各一份**：`README.md` 为英文主版本，`README.zh-CN.md` 为中文版本。改一份必须在同一 PR 内改另一份，两份顶部都保留语言切换链接。
 3. **RFC 中英各一份**：每份 RFC 提交 `docs/rfcs/NNNN-name.md`（中文）与 `NNNN-name.en.md`（英文），编号相同、内容语义一致，见 [docs/rfcs/README.md](docs/rfcs/README.md)「语言要求」。只有一份的 RFC 不进入评审。
-4. **PR 标题与正文一律英文**：标题沿用约定式提交格式（`feat:`、`fix:`…），正文按 `.github/pull_request_template.md` 用英文填写，检查项也用英文勾选。评审讨论可以用中文，但合并进仓库的 PR 描述必须是英文。
+4. **Issue、PR 标题与正文、Discussion 一律英文**：标题沿用约定式提交格式（`feat:`、`fix:`…），正文按 `.github/pull_request_template.md` 用英文填写，检查项也用英文勾选。Issue 与 Discussion 用英文书写，可附中文翻译但不能替代英文正文。
 5. **commit message 一律英文**：与 PR 语言保持一致，避免仓库历史里中英混排。本规则自写入起生效，历史提交不追溯改写。
-6. **其余文档以中文为主**，但面向外部读者的结论必须能被英文读者理解；必要处给英文摘要，并在 PR 中说明。
+6. **文档英文优先**：运维与索引文档以英文为默认主版本，并在同名 `*.zh-CN.md` 保留中文翻译；新增或修改文档必须同步两份。`docs/PROJECT_SPEC.md` 目前仍为中文，英文翻译另行提交；在英文版落地前，规格修订保留中文并可在 PR 中附英文摘要。
 
 ## 代码风格
 

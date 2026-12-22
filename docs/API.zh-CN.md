@@ -1,0 +1,93 @@
+# octog 当前生产 HTTP API
+
+简体中文 | [English](API.md)
+
+本文描述 `src/bootstrap/composition_root.rs` 通过 `build_persistent` 装配并在主服务 Router 上可达的
+HTTP 契约。它只回答“现在从主服务能调用什么”；库级契约、演进管道和未装配能力不在此范围内。若本文与
+源码不一致，以源码为准；需求语义以 [PROJECT_SPEC.md](PROJECT_SPEC.md) 为准。
+
+## 公共边界
+
+- 服务由 `octog` 二进制启动，通过 `OCTOG_*` 环境变量配置；模板见
+  [config/octog.example.env](../config/octog.example.env)。
+- 监听地址默认是 loopback；当前代码不拒绝非 loopback 地址，部署前必须自行确保只绑定
+  loopback。主服务没有认证器、TLS 或反向代理约定，不要暴露到公网。
+- 所有已列路由都从生产 Router 可达。“可达”不等于“真实外部集成已验证”；本地进程与真实外部系统验证
+  在 [DEPLOYMENT.zh-CN.md](DEPLOYMENT.zh-CN.md) 中保持 `NOT_RUN` 记录。
+
+## 健康
+
+| Method | Path | Purpose | Success | Failure |
+| --- | --- | --- | --- | --- |
+| `GET` | `/healthz` | Process liveness and boot identity | `200` JSON：`status`、`version`、`commit`、`boot_id` | — |
+| `GET` | `/readyz` | Storage-backed readiness | `200` | 存储不可用时 `503` |
+
+`commit` 来自编译期 `OCTOG_COMMIT`；无效或缺失时为 `unknown`。`boot_id` 每次启动生成；Supervisor 可
+通过 `OCTOG_BOOT_ID` 注入。旧探针不得继续检查纯文本 `ok`。启动退出码与数据目录 lease 见部署文档。
+
+## Task API
+
+Task API 是持久生命周期管理 API，不是模型对话 API。创建 Task 只写入初始 `Created` 记录，不接收
+Prompt，不注册工作，不启动 Engine 调用。
+
+| Method | Path | Purpose | Request | Success | Errors |
+| --- | --- | --- | --- | --- | --- |
+| `POST` | `/api/tasks` | Create a Task record | `{"task_id": "...", "created_at_millis": 1766000000000}` | `201` + Task response | `422/409/503`；错误体 `{"error": "..."}` |
+| `GET` | `/api/tasks` | List Task records | — | `200` + array | `503` |
+| `GET` | `/api/tasks/{task_id}` | Read one Task | — | `200` + Task response | `404`, `503` |
+| `POST` | `/api/tasks/{task_id}/cancel` | Cancel through the Task FSM | `{"cancelled_at_millis": 1766000000000}` | `200` + Task response | `422/404/409/503` |
+| `GET` | `/api/schema/tasks` | Versioned JSON Schema | — | `200` + `{"api_version":"1","schema":...}` | — |
+
+`task_id` 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`；时间戳是调用方提供的 epoch milliseconds。
+状态集合是 `created`、`queued`、`running`、`waiting_approval`、`needs_human_check`、`completed`、
+`failed`、`cancelled`。完整字段与错误枚举由 `/api/schema/tasks` 发布；协议类型集中在
+`src/adapters/http/protocol.rs`。
+
+## Runtime status
+
+`GET /api/status` 返回脱敏快照：Task 状态计数、资源键、Engine 标识和最近错误分类。它不包含 Prompt、
+模型输出、凭据或完整路径。快照失败返回不带原因的 `503`。当前 Background Track 队列块是占位：容量是配置
+常量，计数恒为 `0`。
+
+## Task Watchdog SSE
+
+`GET /api/watchdog/events` 以 Server-Sent Events 广播 `task_timeout`。载荷只含 Task id。每个订阅者
+有有界缓冲；慢消费者会跳过错过的事件，事件不重排、不回放。需要精确状态的客户端必须调用 Task API
+重新同步。优雅停机会主动结束所有流。
+
+## Inbox
+
+| Method | Path | Purpose | Success | Errors |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/inbox` | List user-visible notice intents | `200` + page | `422`, `503` |
+| `POST` | `/api/inbox/{intent_id}/close` | Idempotently close one intent | `200` | `404`, `409`, `503` |
+| `POST` | `/api/inbox/{intent_id}/ignore` | Idempotently ignore one intent | `200` | `404`, `409`, `503` |
+
+查询参数 `limit` 限制页大小，`before_created_at_millis` 与 `before_intent_id` 组成游标。条目按时间
+倒序、再按 `intent_id` 倒序。默认没有外部通知通道；本地 Inbox 是当前可用的用户可见面。
+
+## Trusted-host retention orchestration
+
+`GET /api/schema/trusted-host/retention-orchestration` 返回版本化 Schema，无需授权。
+
+受保护路由当前以 `TrustedHostAuthorizationExtractor::Unauthorized` 装配，并 fail-closed：
+
+- `GET /api/trusted-host/retention-orchestration/audit`
+- `GET /api/trusted-host/retention-orchestration/{attempt_id}/status`
+- `POST /api/trusted-host/retention-orchestration/outcomes`
+
+中间件在解析请求体或查询参数前拒绝请求，受保护路由统一返回
+`401 {"error":"unauthorized"}`。这不是可开关的演示模式；必须先交付并把认证结果映射为
+`Authorized`，宿主才能使用这些路由。
+
+## 未装配为 HTTP 的能力
+
+以下能力可以随配置装配到 Composition，但没有生产 HTTP 入口，也没有 HTTP 调用方：
+
+- SignalMonitor 与 `[[signal_sources]]`：读取 Feed 或目录信号，进入 Notification Policy 与 Notice 账本。
+- Evolution Skill（Skill 写入）、Tool（Docker 工具验证）与 Core（核心变更 Worktree + cargo 门禁）。
+
+它们只能通过 Composition 的专用访问器在进程内使用。Tool 依赖真实 Docker；Core 的真实 cargo 门禁默认
+测试是 `#[ignore]`。相关安全边界以 [PROJECT_SPEC.md](PROJECT_SPEC.md) 和
+[DEPLOYMENT.zh-CN.md](DEPLOYMENT.zh-CN.md) 为准，不得从 HTTP 语义倒推成自动触发器。
+

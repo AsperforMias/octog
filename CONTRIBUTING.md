@@ -36,9 +36,9 @@
 完整规则见 [AGENTS.md](AGENTS.md)「语言规则」，投稿时至少要满足：
 
 - **代码注释一律英文**（含文档注释、日志、错误文案、测试断言消息），源码里不写中文注释；
-- **PR 标题与正文一律英文**，commit message 同样用英文；
-- 改 `README.md` 必须同步改 `README.en.md`；新增或修改 RFC 必须同时提交中文与英文两份；
-- 其余文档以中文为主，但结论要能被英文读者读懂。
+- **Issue、PR 标题与正文、Discussion、commit message 一律英文**，可附中文翻译但不替代英文正文；
+- 改 `README.md` 必须同步改 `README.zh-CN.md`；运维与索引文档英文为主，并在同名 `*.zh-CN.md` 保留中文翻译；
+- 新增或修改 RFC 必须同时提交中文与英文两份；`docs/PROJECT_SPEC.md` 目前仍为中文，英文翻译另行提交。
 
 ## 开发规范（Rust）
 

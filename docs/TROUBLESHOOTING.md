@@ -1,78 +1,95 @@
-# octog 故障排查
+# octog troubleshooting
 
-本文把当前已实现的失败信号整理成运维可执行的判断路径。它不引入新的恢复动作；副作用账本中的
-`Executing` 一律转 `Unknown`，禁止自动重放。任何失败都不要删除 `OCTOG_DATA_DIR` 来“修复”状态。
+English | [简体中文](TROUBLESHOOTING.zh-CN.md)
 
-## 主服务启动失败
+This document turns currently implemented failure signals into operator-actionable decision paths.
+It introduces no new recovery action: `Executing` in the side-effect ledger always becomes
+`Unknown`, and automatic replay is prohibited. Never delete `OCTOG_DATA_DIR` to "fix" state after
+any failure.
 
-主服务按退出码报告确定性失败，不要解析 stderr 来做控制流。
+## Main service startup failures
 
-| 退出码 | 含义 | 检查与处理 |
+The main service reports deterministic failures through exit codes; do not parse stderr for control
+flow.
+
+| Exit code | Meaning | Check and action |
 | --- | --- | --- |
-| `0` | 正常退出或优雅停机 | — |
-| `1` | 未分类错误或环境失败 | 查看 stderr 的 `Error:` 行；确认文件系统、权限和运行环境 |
-| `2` | 配置加载或校验失败 | 对照 [CONFIGURATION.md](CONFIGURATION.md)；错误只命名变量、字段或键 |
-| `3` | `<data_dir>/octog.lock` 指向的 pid 仍存活 | 停止另一个 octog 实例。确认不是 octog 后才可删除 lease 文件 |
-| `4` | 监听地址被占用 | 释放 `OCTOG_SERVICE_BIND` 上的端口，或换一个 loopback 地址 |
+| `0` | Normal exit or graceful shutdown | — |
+| `1` | Unclassified error or environment failure | Inspect the `Error:` line on stderr; verify filesystem, permissions, and runtime environment |
+| `2` | Configuration loading or validation failed | Check [CONFIGURATION.md](CONFIGURATION.md); errors name only variables, fields, or keys |
+| `3` | The pid recorded in `<data_dir>/octog.lock` is still alive | Stop the other octog instance. Delete the lease file only after confirming it does not belong to octog |
+| `4` | Listen address is already in use | Release the port on `OCTOG_SERVICE_BIND`, or choose another loopback address |
 
-lease 接管依赖硬链接。FAT/exFAT 不支持硬链接，启动会以退出码 `1` 拒绝；请使用支持硬链接的文件系统。
-强杀后残留的 lease 会被保守接管；pid 复用时宁可拒绝启动，也不要误接管。
+Lease takeover relies on hard links. FAT/exFAT do not support hard links, so startup is rejected
+with exit code `1`; use a filesystem that supports hard links. A lease left behind after a forced
+kill is taken over conservatively; when a pid has been reused, the service prefers refusing startup
+over mis-taking over the lease.
 
-## 健康检查与模型 Engine
+## Health checks and model Engines
 
-- `/healthz` 返回 JSON，不要继续匹配纯文本 `ok`。`commit` 是 `unknown` 通常说明二进制编译时没有
-  注入有效 `OCTOG_COMMIT`。
-- `/readyz` 返回 503 表示存储不可用，不要转发流量；检查数据目录所在磁盘、权限和 SQLite 文件。
-- 服务启动但模型不可用时，先确认 `OCTOG_LLM_BASE_URL` / `OCTOG_LLM_MODEL` 成对出现，再确认
-  `OCTOG_LLM_API_KEY_ENV` 命名的变量存在。Supervisor 模式下还必须确认这些变量都在 `child_env` 里。
-- 主服务没有认证和 TLS。如果需要外部访问，必须在交付真实认证边界之前停止部署，而不是绕过
-  trusted-host 的 401。
+- `/healthz` returns JSON; do not keep matching plain-text `ok`. A `commit` of `unknown` usually
+  means the binary was compiled without a valid injected `OCTOG_COMMIT`.
+- `/readyz` returning 503 means storage is unavailable; do not forward traffic. Check the disk
+  hosting the data directory, permissions, and SQLite files.
+- If the service starts but the model is unavailable, first confirm that `OCTOG_LLM_BASE_URL` /
+  `OCTOG_LLM_MODEL` appear as a pair, then confirm that the variable named by
+  `OCTOG_LLM_API_KEY_ENV` exists. Under the Supervisor, also confirm all of these variables are
+  listed in `child_env`.
+- The main service has no authentication or TLS. If external access is needed, stop the deployment
+  until a real authentication boundary is delivered rather than bypassing the trusted-host 401.
 
-## Supervisor 失败
+## Supervisor failures
 
-`octog-supervisor` 是一次有界运行。子进程退出码 2/3/4 会映射到 Supervisor 的 13/12/11；
-探活超时、重定向、spawn 失败和取消分别对应 17/16/14/10。
+`octog-supervisor` is one bounded run. Child exit codes 2/3/4 map to Supervisor 13/12/11; probe
+timeout, redirect, spawn failure, and cancellation map to 17/16/14/10 respectively.
 
-| 退出码 | 含义 | 处理 |
+| Exit code | Meaning | Action |
 | --- | --- | --- |
-| `2` | Supervisor 自身配置或预检失败 | 检查 `managed_root`、`checkout`、`bind`、`child_env` 和路径格式 |
-| `10` | 操作者取消 | 等待有界终止完成；确认没有残留 `octog` 或 `cargo` 进程后再重试 |
-| `11` / `12` / `13` | 端口、数据目录 lease 或子进程配置冲突 | 按主服务退出码 4/3/2 对应处理 |
-| `14` / `15` | 子进程无法启动，或以其他代码退出 | 检查 `child_command` 和子进程 stderr；不要把任意退出码解释成健康 |
-| `16` / `17` | 探活收到重定向，或预算内没有健康身份 | 检查代理、反向代理和 `/healthz` 探针；Supervisor 禁止重定向 |
-| `20` | E0–E6 拒绝回退 | 看 diagnostics 中的规则名；先人工修复工作区、锚点或提交拓扑 |
-| `21` | 子进程树未确认终止，或 reset/re-check 失败 | 不要执行 reset。先确认进程消失，再人工检查受管检出 |
-| `22` / `23` | 唯一重建失败，或重建后仍不健康 | 保留 diagnostics 和数据目录；人工决定下一步，不自动重试 |
-| `24` / `25` | `HEAD` 身份不可证明，或阶段协议违规 | 检查 Git 仓库和构建注入；不要手工伪造锚点 |
+| `2` | Supervisor's own configuration or preflight failed | Check `managed_root`, `checkout`, `bind`, `child_env`, and path formats |
+| `10` | Operator cancellation | Wait for bounded termination to finish; confirm no `octog` or `cargo` processes remain before retrying |
+| `11` / `12` / `13` | Port, data directory lease, or child configuration conflict | Handle as main service exit codes 4/3/2 respectively |
+| `14` / `15` | Child failed to spawn, or exited with another code | Check `child_command` and child stderr; do not interpret arbitrary exit codes as healthy |
+| `16` / `17` | Probe received a redirect, or no healthy identity within budget | Check proxies, reverse proxies, and `/healthz` probes; the Supervisor forbids redirects |
+| `20` | E0–E6 refused rollback | Read the rule name in diagnostics; first repair the working tree, anchor, or commit topology manually |
+| `21` | Child process tree not confirmed stopped, or reset/re-check failed | Do not run reset. First confirm processes have disappeared, then inspect the managed checkout manually |
+| `22` / `23` | The single rebuild failed, or the service is still unhealthy after rebuild | Preserve diagnostics and the data directory; decide next steps manually; do not retry automatically |
+| `24` / `25` | `HEAD` identity cannot be proven, or phase protocol violation | Check the Git repository and build injection; do not hand-forge the anchor |
 
-### 写锚点失败
+### Anchor write failures
 
-`anchor` 退出码 30–34 分别表示：服务身份无效、`HEAD` 已是稳定提交、`HEAD^` 不是运行中提交、
-Git 失败、锚点写入失败。锚点只应在候选已检出且稳定版仍在运行时写入；`HEAD` 漂移时不要覆盖
-`<data_dir>/supervisor/stable.json`。
+`anchor` exit codes 30–34 mean respectively: invalid service identity, `HEAD` is already the stable
+commit, `HEAD^` is not the running commit, Git failure, and anchor write failure. The anchor should
+be written only when the candidate is checked out and the stable version is still running; do not
+overwrite `<data_dir>/supervisor/stable.json` when `HEAD` drifts.
 
-### Windows 特别事项
+### Windows specifics
 
-- 正在运行的 exe 会锁住文件。重建必须使用独立 `--target-dir`，并让 `child_command` 指向该目录里的
-  二进制。
-- `taskkill /T /F` 是尽力而为。若 diagnostics 是 `ChildNotStopped`，不要 reset；先确认进程树已消失。
-- `.cmd` / `.bat` 包装器不会被解析。需要时写完整可执行文件路径。
-- 子进程 stdout/stderr 只有在 Supervisor 自己连接终端时才继承；重定向时会被丢弃。
+- A running exe locks the file. Rebuild into a separate `--target-dir` and point `child_command` at
+  the binary in that directory.
+- `taskkill /T /F` is best effort. If diagnostics report `ChildNotStopped`, do not reset; first
+  confirm the process tree has disappeared.
+- `.cmd` / `.bat` wrappers are not resolved. Write the full executable path when needed.
+- Child stdout/stderr are inherited only when the Supervisor itself is attached to a terminal; they
+  are discarded in redirected contexts.
 
-## 数据与回滚
+## Data and rollback
 
-- SQLite 使用 WAL。备份和迁移数据目录时不要只复制 `octog.db`；应停机后保留数据库及其 companion
-  files 的一致副本。
-- 回滚旧二进制时，如果数据目录包含更高版本迁移，旧版本会因 `VersionMissing` 拒绝启动；迁移内容被
-  改写会因 `VersionMismatch` 拒绝启动。回滚前先核对迁移清单。
-- 优雅停机最长约为 `OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS` 的 3 倍；脚本等待上限应按此设置。
-- SSE 慢消费者会跳过错过的事件，不重排、不回放。需要精确状态时调用 Task API 重新同步。
-- Evolution Core 的 Worktree 含未提交内容、`target/` 之外被忽略文件，或请求最终为
-  `NeedsHumanCheck` 时，不会被自动清理。必须人工检查后再 `git worktree remove`。
+- SQLite uses WAL. When backing up or migrating the data directory, do not copy only `octog.db`;
+  stop the service and keep a consistent copy of the database and its companion files.
+- When rolling back to an older binary, if the data directory contains migrations from a higher
+  version, the old version refuses to start with `VersionMissing`; if migration content was
+  rewritten, it refuses with `VersionMismatch`. Verify the migration list before rollback.
+- Graceful shutdown takes at most roughly 3× `OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS`; size script wait
+  limits accordingly.
+- Slow SSE consumers skip missed events without reordering or replay. Call the Task API to
+  resynchronize when exact state is needed.
+- Evolution Core Worktrees with uncommitted content, ignored files outside `target/`, or requests
+  ending in `NeedsHumanCheck` are never cleaned automatically. Inspect them manually before running
+  `git worktree remove`.
 
-## 架构门禁失败
+## Architecture gate failures
 
-`cargo run --locked --quiet -p octog-archcheck` 返回非零时，输出按 `文件:行:原因` 定位。先按规格的
-依赖方向、Ports 纯度和当前 Phase 依赖清单修复代码；不要用注释、宏绕过或放宽 CI 来消除失败。
-测试夹具期望必须由真实二进制生成。
-
+When `cargo run --locked --quiet -p octog-archcheck` returns non-zero, its output localizes by
+`file:line:reason`. First fix the code according to the specification's dependency direction, Ports
+purity, and current Phase dependency allowlist; do not silence failures with comments, macro
+bypasses, or by weakening CI. Fixture expectations must be generated by real binaries.
