@@ -309,6 +309,9 @@ pub fn persist(dir: &Path, report: &Report) -> EvalResult<PathBuf> {
         }
     };
     if let Err(err) = file.write_all(&body).and_then(|()| file.sync_all()) {
+        // Close the handle before removal: on Windows `remove_file` fails with a sharing
+        // violation while the file is still open, which would defeat the rollback.
+        drop(file);
         // Roll back the partial file; if removal fails too, surface the write error, because
         // the report must not be treated as persisted.
         let _ = std::fs::remove_file(&path);
