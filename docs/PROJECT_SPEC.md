@@ -2443,7 +2443,9 @@ Phase 23 不得为无上游 ACP bridge 的 harness 手写协议，不得自动�
 - `tools/octog-eval` 工具 crate，位于产品依赖 allowlist 之外；无生产 Runtime 接口、生产评估状态、生产 migration、
   HTTP 入口、service/daemon/scheduler 或新运行模式。
 - Regression Dataset manifest：只允许 `regression` kind；`schema_version` 白名单校验；`dataset_revision` 和
-  `content_digest` 唯一解析到执行内容；每个 case 有唯一 `case_id` 和可验证 `origin`。
+  `content_digest` 唯一解析到执行内容；每个 case 有唯一 `case_id` 和可验证 `origin`。内容身份与 Git 身份分离：
+  `content_digest` 只覆盖数据集语义内容，计算时排除自身和 `dataset_revision`，避免 commit SHA 循环依赖；校验时独立验证
+  `dataset_revision` 指向的 commit 存在，且其跟踪的 manifest 与 case 文件等于实际执行内容。
 - 确定性 grader：只允许 `l0_invariant`（权限拒绝、禁止副作用、状态机合法性、账本完整性、重启不确定性、replay 拒绝）
   与 `l1_contract`（HTTP、FSM、存储、Adapter 公共契约）两个层级；Golden、Held-out、LLM-as-a-judge 和自动优化不在本阶段。
 - Evidence Report：`repo`、`commit_sha`、`evaluator_version`、`dataset_revision`、`dataset_content_digest`、

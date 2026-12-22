@@ -98,13 +98,21 @@ an immutable manifest with:
 - `schema_version`: integer, currently `1`; unknown fields and unknown kinds fail validation.
 - `dataset_revision`: the Git commit SHA containing the executed manifest and cases.
 - `content_digest`: SHA-256 over the canonical JSON serialization of the manifest and case list,
-  excluding the `content_digest` field from its own input.
+  excluding both `content_digest` and `dataset_revision` from its own input.
 - `cases`: the ordered case list, each with `case_id`, `origin`, `inputs`, and `expected`.
 
 `case_id` is unique within the dataset revision. `origin` must reference an existing tracked test,
 issue, PR, RFC, or commit. Inputs and expectations must not contain raw prompts, raw model output,
 credentials, tokens, or sensitive paths; validation is fail-closed when sanitization cannot prove
 an artifact safe.
+
+Content identity and Git identity are distinct. `content_digest` covers only the dataset's
+semantic content, so `dataset_revision` is excluded before digest computation. This avoids a
+circular dependency: the commit SHA depends on the committed manifest bytes, which already contain
+`content_digest`. At validation time the harness must separately verify that the commit named by
+`dataset_revision` exists and contains the exact executed manifest and case files. Digest
+mismatch, a missing commit, or a revision whose tracked dataset content differs from the executed
+content all fail validation before an evaluation run starts.
 
 ## Grader interface
 
@@ -124,8 +132,8 @@ credentials.
 
 Dataset and report `content_digest` values use one convention. The digest input is UTF-8 encoded
 output of [RFC 8785 (JSON Canonicalization Scheme, JCS)](https://www.rfc-editor.org/rfc/rfc8785),
-with the `content_digest` field excluded from the payload before canonicalization. The digest is
-SHA-256 over those canonical bytes.
+with `content_digest` excluded from the payload before canonicalization; a dataset additionally
+excludes `dataset_revision`. The digest is SHA-256 over those canonical bytes.
 
 Implementations must follow RFC 8785 rather than a provider-specific JSON serializer, including its
 recursive object-key ordering, string serialization, and number serialization. In particular,
@@ -254,7 +262,10 @@ and records exact-SHA evidence in the closing comment of its tracking issue.
 # Test matrix
 
 - **T1**: a dataset with an unknown kind, unknown field, duplicate `case_id`, missing origin, or
-  failed sanitization is rejected with the exact path.
+  failed sanitization is rejected with the exact path. A canonical-digest vector proves that
+  dataset `content_digest` excludes both itself and `dataset_revision`. A missing
+  `dataset_revision` commit, or one whose tracked dataset content differs from the executed
+  content, fails validation before a run starts.
 - **T2**: Golden and Held-out dataset kinds are rejected in this phase.
 - **T3**: an L0 grader detects permission denial, an illegal state transition, a missing ledger
   record, and a replay attempt; each violation yields `fail`.
