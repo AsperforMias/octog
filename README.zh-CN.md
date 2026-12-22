@@ -300,6 +300,7 @@ README 英文版为 `README.md`、中文版为 `README.zh-CN.md`，改一份必�
 | [docs/DEPLOYMENT.zh-CN.md](docs/DEPLOYMENT.zh-CN.md) | 启动、验证、回滚与 Supervisor |
 | [docs/TROUBLESHOOTING.zh-CN.md](docs/TROUBLESHOOTING.zh-CN.md) | 启动、Supervisor 与回滚排查 |
 | [docs/DATA_LAYOUT.zh-CN.md](docs/DATA_LAYOUT.zh-CN.md) | 数据目录、审计事实与禁止清理项 |
+| [docs/EVALUATION.zh-CN.md](docs/EVALUATION.zh-CN.md) | dev-only 评估 harness、回归数据集与不可变证据报告 |
 | [docs/rfcs/](docs/rfcs/README.md) | 重大设计提案 |
 
 运维文档同时提供 `*.zh-CN.md` 中文版；规格目前仍为中文，英文翻译另行提交。

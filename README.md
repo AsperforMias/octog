@@ -317,6 +317,7 @@ English.
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Startup, verification, rollback and the supervisor |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Startup, supervisor and rollback triage |
 | [docs/DATA_LAYOUT.md](docs/DATA_LAYOUT.md) | Data directory, durable facts and cleanup prohibitions |
+| [docs/EVALUATION.md](docs/EVALUATION.md) | Dev-only evaluation harness, regression datasets and immutable evidence reports |
 | [docs/rfcs/](docs/rfcs/README.en.md) | Substantial design proposals |
 
 The operation guides also have Chinese translations (`*.zh-CN.md`). The specification is currently

@@ -1390,6 +1390,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "octog-eval"
+version = "0.1.0"
+dependencies = [
+ "octog",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "octog-supervisor"
 version = "0.1.0"
 dependencies = [

@@ -22,7 +22,7 @@ path = "src/main.rs"
 
 [workspace]
 resolver = "3"
-members = ["crates/octog-supervisor", "tools/archcheck"]
+members = ["crates/octog-supervisor", "tools/archcheck", "tools/octog-eval"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

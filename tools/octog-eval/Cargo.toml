@@ -1,0 +1,31 @@
+[package]
+name = "octog-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dev-only evaluation harness for the octog workspace (Phase 24; RFC 0015)"
+default-run = "octog-eval"
+publish = false
+
+[lib]
+name = "octog_eval"
+path = "src/lib.rs"
+
+[[bin]]
+name = "octog-eval"
+path = "src/main.rs"
+
+# Tooling-only dependencies (RFC 0015 D6): they never enter the product crates, so the
+# dependency allowlist in spec section 15.2 / 16 (which governs the root `octog` package and
+# every crate under `crates/`) stays intact. Versions reuse the workspace pins.
+[dependencies]
+octog = { path = "../.." }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid = { version = "1.29", features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
