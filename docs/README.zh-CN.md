@@ -9,14 +9,15 @@
 
 ```text
 docs/
-├── README.md        # 本索引
-├── PROJECT_SPEC.md  # 项目规格：唯一需求事实源
-├── API.md          # 当前生产 HTTP API 与装配边界
-├── CONFIGURATION.md # 当前配置入口、默认值与失败边界
-├── TROUBLESHOOTING.md # 启动、Supervisor、数据与回滚的排查路径
-├── DATA_LAYOUT.md  # 数据目录、SQLite 表组与 Supervisor 锚点
-├── DEPLOYMENT.md   # 部署、验证与回滚
-├── *.zh-CN.md      # 上述运维文档的中文版
+├── README.md        # 英文索引
+├── README.zh-CN.md  # 本索引（中文）
+├── PROJECT_SPEC.md  # 项目规格：唯一需求事实源（中文）
+├── API.md           # 当前生产 HTTP API 与装配边界（英文版）
+├── CONFIGURATION.md # 当前配置入口、默认值与失败边界（英文版）
+├── TROUBLESHOOTING.md # 启动、Supervisor、数据与回滚的排查路径（英文版）
+├── DATA_LAYOUT.md   # 数据目录、SQLite 表组与 Supervisor 锚点（英文版）
+├── DEPLOYMENT.md    # 部署、验证与回滚（英文版）
+├── *.zh-CN.md       # 上述运维文档的中文版
 └── rfcs/            # 重大设计提案（Request for Comments）
     ├── README.md        # RFC 流程与规则
     ├── README.en.md     # 同上，英文版
@@ -84,7 +85,7 @@ Issue、PR 和 exact-Head CI 证据为准。
 - 权威顺序：规格是**需求**的权威来源；RFC 是**设计意图**的记录；源码是**已实现行为**的权威来源。三者不一致时按这个顺序判断。
 - API 文档只描述生产装配可达的行为。库级能力、真实外部集成状态和 HTTP 不可达的演进管道必须保留
   明确边界，不得写成公开入口。
-- 规格里的安全不变量（状态机、锁、审批票据、副作用账本、恢复规则）不得被文档或 RFC 静默改写；确需变更时，规格修订与实现改动放在同一个 PR 里。
+- 规格里的安全不变量（状态机、锁、审批票据、副作用账本、恢复规则）不得被文档或 RFC 静默改写；确需变更时，规格修订随 RFC 放在同一个 PR 内，不得先改规格或事后另开 PR。
 - 本仓库是公开仓库，文档必须对外部读者可读：不写客户或合作方名称，不链需内网鉴权的文档，引用一律用公开 issue / PR / RFC / 上游文档。
 - 代码示例必须与规格一致；规格改了要同步相关文档。
 - 提交文档改动时同步更新本索引。

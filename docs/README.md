@@ -94,7 +94,8 @@ by the corresponding Issue, PR, and exact-Head CI evidence.
   must retain explicit boundaries and must not be presented as public entry points.
 - Safety invariants in the specification (state machine, locks, approval tickets, side-effect
   ledger, recovery rules) must not be silently rewritten by documentation or RFCs; when a change is
-  truly required, the specification revision and implementation change go in the same PR.
+  truly required, the specification revision ships in the same PR as its RFC. Do not edit the spec
+  first or open a follow-up PR.
 - This repository is public, and documentation must be readable by external readers: do not name
   customers or partners, do not link to documents that require intranet authentication, and cite
   only public issues / PRs / RFCs / upstream documentation.
