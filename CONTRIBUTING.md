@@ -6,6 +6,7 @@
 
 - **仓库与产品都叫 octog**：仓库名、产品名、二进制与 crate 名、环境变量前缀（`OCTOG_*`）统一为 octog；代码、文档、Issue 与 PR 中不出现其他名称。链接一律指向 `https://github.com/octog/octog/...`。
 - **先读规格**：[docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md)。它是唯一需求事实源：状态机、资源锁、审批、副作用账本与恢复语义的权威定义都在这里，任何涉及这些边界的改动都必须与规格一致。
+- **规格不是新设计的直接修改入口**：新增能力按 Discussion（可选）→ RFC PR → 实现 PR 推进；涉及规格契约或新阶段的规格修订必须随 RFC 放在同一个 PR，不得先改规格或事后另开 PR。详见 [docs/rfcs/README.md](docs/rfcs/README.md)「与规格的关系」。
 - **阶段门禁**：Phase 0～22 必须按顺序实施，前一阶段验收通过才能进入下一阶段（规格 §16）。不要提交属于后续阶段的实现。
 - **当前阶段范围**：Phase 21 是受控能力进化（Skill / Tool / Core，契约见 RFC 0268），进程监督属于 Phase 22。前一阶段验收未通过不得进入下一阶段；阶段目标与顺序见规格 §16～§17。
 - **交付状态**：PR 必须区分 contract、library、production-wired 与 real integration；专项测试通过不能自动声明主服务可达。

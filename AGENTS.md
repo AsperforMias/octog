@@ -4,6 +4,8 @@ This file defines the collaboration and execution rules for the **octog reposito
 
 The specification (spec) is the single source of truth for requirements: [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md). If this file conflicts with the spec, the spec wins, and this file should be corrected by PR.
 
+New capabilities follow Discussion (optional) → RFC PR → implementation PR. Do not edit the spec directly to record an unreviewed design: a spec revision for an existing contract or a new phase ships in the same PR as its RFC (see `docs/rfcs/README.md`, "Relationship with the spec").
+
 ## Naming conventions
 
 - **octog** is the repository name as well as the product name and code identifier: root package / library / binary `octog`, crate `octog-supervisor`, gate binary `octog-archcheck`, environment variable prefix `OCTOG_*`. Always use octog in code, documentation, commit messages, PRs, issues, and AI host replies; do not use any other repository or product name.
