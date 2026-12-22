@@ -1,0 +1,6 @@
+architecture check failed: 4 violation(s)
+
+  - crates/octog-core/src/contracts/mod.rs:2: contracts/ contains sqlx (§4.6 forbids leaking driver types)
+  - crates/octog-core/src/contracts/mod.rs:2: contracts/ contains SqlitePool (§4.6 forbids leaking driver types)
+  - crates/octog-core/src/contracts/mod.rs:2: sqlx may only appear in adapters/storage/ (§3.2 item 5)
+  - crates/octog-core/src/contracts/mod.rs:2: contracts/ references unauthorized external crate `sqlx`

@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/src/lib.rs:2: `src root` must not depend on `adapters` — the crate root (lib.rs / main.rs) only declares modules and starts the program; it carries no business logic.

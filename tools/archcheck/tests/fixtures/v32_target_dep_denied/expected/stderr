@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/Cargo.toml: dependency `sqlx` (target `cfg(unix)`) is outside the Phase 1 allowlist (§16)

@@ -1,0 +1,1302 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The single place where concrete adapters are wired to the core (spec §3.2 item 6).
+//!
+//! `main.rs` may only name `contracts` and `bootstrap`; every construction order decision lives
+//! here so there is exactly one file to read when asking "which Engine runs what?".
+//!
+//! Phase 1 statement: the registry holds the ACP presets this phase ships (Claude Code, Codex
+//! CLI). Registration only builds configuration — no process is started until a Session is
+//! created — so a host without `npx` still boots and fails at session time with the engine's own
+//! diagnosis instead of refusing to start.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::adapters::engines::acp::preset;
+use crate::adapters::engines::engine_selector::EngineSelector;
+use crate::adapters::engines::llm::ModelProviderEngine;
+use crate::adapters::engines::llm::config::{LlmEngineConfig, ProviderKind};
+use crate::adapters::engines::registry::EngineCatalog;
+use crate::adapters::gates::cargo::CargoGateRunner;
+use crate::adapters::http::{ProcessIdentity, ServiceRouter, TaskWatchdogEvent, TaskWatchdogFeed};
+use crate::adapters::sandbox::{DockerSandboxAdapter, TokioSandboxCommandRunner};
+use crate::adapters::signals::address::ValidatingResolver;
+use crate::adapters::signals::directory::{DirectoryLimits, DirectorySourceConfig};
+use crate::adapters::signals::feed::{FeedSource, FeedSourceConfig, ReqwestTransport};
+use crate::adapters::skills::audit_repo::AuditRepo;
+use crate::adapters::skills::store::LocalSkillFiles;
+use crate::adapters::storage::sqlite::approvals::SqliteApprovalRepository;
+use crate::adapters::storage::sqlite::evolution::SqliteEvolutionRepository;
+use crate::adapters::storage::sqlite::ledger::{
+    SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
+};
+use crate::adapters::storage::sqlite::notices::SqliteNoticeRepository;
+use crate::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
+use crate::adapters::storage::sqlite::resource_locks::SqliteResourceLockRepository;
+use crate::adapters::storage::sqlite::retention_orchestration::SqliteRetentionOrchestrationRepository;
+use crate::adapters::storage::sqlite::signals::SqliteSignalRepository;
+use crate::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use crate::adapters::worktree::core::GitCoreWorktree;
+use crate::adapters::worktree::git::GitWorktreeAdapter;
+use crate::bootstrap::boot_identity::{BUILD_COMMIT, boot_id};
+use crate::contracts::events::DomainEvent;
+use crate::contracts::notices::NoticeRepository;
+use crate::contracts::ports::StartupReconciliation;
+use crate::contracts::ports::{ExecutionEnginePort, PermissionHandler};
+use crate::kernel::permission::DenyAllTools;
+use crate::kernel::routing::{EngineRouting, FallbackPolicy};
+use crate::kernel::scoped_token::ScopedTokenManager;
+use crate::runtime::evolution_core::{CorePipeline, CorePolicy, EvolutionMetrics};
+use crate::runtime::evolution_skill::{Clock, SkillPipeline};
+use crate::runtime::evolution_tool::{ToolLimits, ToolValidator};
+use crate::runtime::notice_worker::{NoticeGate, NoticeMetrics};
+use crate::runtime::operation_review_host::OperationReviewHostService;
+use crate::runtime::outbox_publisher::OutboxPublisher;
+use crate::runtime::retention_orchestration_api::RetentionOrchestrationApi;
+use crate::runtime::retention_orchestration_host::RetentionOrchestrationHostService;
+use crate::runtime::retention_orchestration_http::TrustedHostAuthorizationExtractor;
+use crate::runtime::service_lifecycle::ServiceLifecycle;
+use crate::runtime::service_lifecycle::StorageReadiness;
+use crate::runtime::signal_monitor::{SignalMonitor, WatcherSource, WatcherTiming};
+use crate::runtime::status_monitor::{RuntimeQueue, RuntimeStatusMonitor};
+use crate::runtime::task_manager::TaskManager;
+use crate::runtime::watchdog::TaskWatchdog;
+
+use super::{Config, LlmSettings, SignalSourceSettings};
+
+/// The Core pipeline over the persistent SQLite adapters.
+type CoreStack = CorePipeline<
+    SqliteApprovalRepository,
+    SqliteTaskLedger,
+    SqliteResourceLockRepository,
+    GitWorktreeAdapter,
+    SqliteOperationLedger,
+>;
+
+/// Assembled runtime: the router plus the ids it can reach.
+#[derive(Debug)]
+pub struct Composition {
+    router: EngineSelector,
+    engine_ids: Vec<String>,
+    routing: EngineRouting,
+    fallback: FallbackPolicy,
+    /// Receiver of the fallback event stream. Phase 3 replaces this with the real bus, but
+    /// the wiring stays here: a consumer that drops the receiver only loses events, it never
+    /// blocks Session creation (the sink is best-effort by design).
+    events: mpsc::Receiver<DomainEvent>,
+    task_ledger: Option<SqliteTaskLedger>,
+    operation_ledger: Option<SqliteOperationLedger>,
+    outbox: Option<SqliteOutbox>,
+    reconciliation: Option<SqliteStartupReconciliation>,
+    task_manager: Option<TaskManager>,
+    monitoring: Option<Arc<RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>>>,
+    watchdog: Option<Arc<TaskWatchdog>>,
+    watchdog_feed: Option<TaskWatchdogFeed>,
+    health: Option<Arc<StorageReadiness>>,
+    service: Option<ServiceLifecycle>,
+    operation_review_host: Option<Arc<OperationReviewHostService>>,
+    signal_monitor: Option<Arc<SignalMonitor>>,
+    notice_repository: Option<Arc<SqliteNoticeRepository>>,
+    notice_metrics: Option<Arc<NoticeMetrics>>,
+    evolution_repository: Option<Arc<SqliteEvolutionRepository>>,
+    evolution_skill: Option<Arc<SkillPipeline>>,
+    /// Phase 21 Tool validator. The only place the Docker Sandbox adapter is assembled
+    /// (spec section 17.6, RFC 0268 v2), and only when `[evolution]` is configured.
+    evolution_tool: Option<Arc<ToolValidator>>,
+    /// Phase 21 Core core-change pipeline, assembled only when `[evolution]` is configured.
+    evolution_core: Option<Arc<CoreStack>>,
+}
+
+/// Identity `/healthz` reports (RFC 0269 §1). The boot identity is the process-wide one drawn on
+/// first use; `main` refuses to start when it cannot be drawn, so `unknown` here is unreachable
+/// in the service and only names the case for library callers.
+fn process_identity() -> ProcessIdentity {
+    ProcessIdentity {
+        version: crate::VERSION,
+        commit: BUILD_COMMIT,
+        boot_id: boot_id().unwrap_or("unknown"),
+    }
+}
+
+impl Composition {
+    /// Router for creating Sessions.
+    pub fn router(&self) -> &EngineSelector {
+        &self.router
+    }
+
+    /// Ids of the registered Engines, sorted.
+    pub fn engine_ids(&self) -> &[String] {
+        &self.engine_ids
+    }
+
+    /// Routing table the runtime was assembled with.
+    pub fn routing(&self) -> &EngineRouting {
+        &self.routing
+    }
+
+    /// Fallback policy the runtime was assembled with.
+    pub fn fallback(&self) -> &FallbackPolicy {
+        &self.fallback
+    }
+
+    /// Receiver of the fallback event stream.
+    pub fn events(&mut self) -> &mut mpsc::Receiver<DomainEvent> {
+        &mut self.events
+    }
+
+    /// Durable Task ledger, when persistence was wired.
+    pub fn task_ledger(&self) -> Option<&SqliteTaskLedger> {
+        self.task_ledger.as_ref()
+    }
+
+    /// Durable operations ledger, when persistence was wired.
+    pub fn operation_ledger(&self) -> Option<&SqliteOperationLedger> {
+        self.operation_ledger.as_ref()
+    }
+
+    /// Durable outbox, when persistence was wired.
+    pub fn outbox(&self) -> Option<&SqliteOutbox> {
+        self.outbox.as_ref()
+    }
+
+    /// Startup reconciler, when persistence was wired.
+    pub fn reconciliation(&self) -> Option<&SqliteStartupReconciliation> {
+        self.reconciliation.as_ref()
+    }
+
+    /// Runtime task management API, when persistence was wired.
+    pub fn task_manager(&self) -> Option<&TaskManager> {
+        self.task_manager.as_ref()
+    }
+
+    /// Runtime status monitoring API, when persistence was wired.
+    pub fn monitoring(
+        &self,
+    ) -> Option<&Arc<RuntimeStatusMonitor<SqliteTaskLedger, SqliteResourceLockRepository>>> {
+        self.monitoring.as_ref()
+    }
+
+    /// Task Watchdog, when persistence was wired.
+    pub fn watchdog(&self) -> Option<&Arc<TaskWatchdog>> {
+        self.watchdog.as_ref()
+    }
+
+    /// Fan-out that carries Watchdog timeouts to the Task Watchdog SSE route.
+    pub fn watchdog_feed(&self) -> Option<&TaskWatchdogFeed> {
+        self.watchdog_feed.as_ref()
+    }
+
+    /// Phase 7 storage readiness, when persistence was wired.
+    pub fn health(&self) -> Option<&Arc<StorageReadiness>> {
+        self.health.as_ref()
+    }
+
+    /// Phase 7 service lifecycle, when persistence was wired.
+    ///
+    /// Hands the lifecycle out by value: its background tasks (Watchdog, Outbox publisher) are
+    /// `FnOnce`, so a clone would silently run the service without them. It can be taken once.
+    pub fn service(&mut self) -> Option<ServiceLifecycle> {
+        self.service.take()
+    }
+
+    /// Phase 9 trusted-host Operation Review service, when persistence was wired.
+    pub fn operation_review_host(&self) -> Option<&Arc<OperationReviewHostService>> {
+        self.operation_review_host.as_ref()
+    }
+
+    /// Phase 19 signal watcher, present only when at least one source is configured.
+    pub fn signal_monitor(&self) -> Option<&Arc<SignalMonitor>> {
+        self.signal_monitor.as_ref()
+    }
+
+    /// Phase 20 notice ledger, present when persistence is wired.
+    pub fn notice_repository(&self) -> Option<&Arc<SqliteNoticeRepository>> {
+        self.notice_repository.as_ref()
+    }
+
+    /// Phase 20 sanitized notice metrics, present when persistence is wired.
+    pub fn notice_metrics(&self) -> Option<&Arc<NoticeMetrics>> {
+        self.notice_metrics.as_ref()
+    }
+
+    /// Phase 21 append-only evolution ledger, present when persistence is wired.
+    pub fn evolution_repository(&self) -> Option<&Arc<SqliteEvolutionRepository>> {
+        self.evolution_repository.as_ref()
+    }
+
+    /// Phase 21 Skill Tier pipeline, present when persistence and `[evolution]` are wired.
+    /// Core is not assembled in this phase.
+    pub fn evolution_skill(&self) -> Option<&Arc<SkillPipeline>> {
+        self.evolution_skill.as_ref()
+    }
+
+    /// Phase 21 Tool offline tool validation pipeline, present when `[evolution]` is configured.
+    pub fn evolution_tool(&self) -> Option<&Arc<ToolValidator>> {
+        self.evolution_tool.as_ref()
+    }
+
+    /// Phase 21 Core core-change pipeline, present when `[evolution]` is configured.
+    pub fn evolution_core(&self) -> Option<&Arc<CoreStack>> {
+        self.evolution_core.as_ref()
+    }
+
+    /// Sanitized evolution counters of the Core pipeline (`evolution_requests_total`,
+    /// `evolution_gate_failures_total`); `None` without `[evolution]`.
+    pub fn evolution_metrics(&self) -> Option<&Arc<EvolutionMetrics>> {
+        self.evolution_core
+            .as_ref()
+            .map(|pipeline| pipeline.metrics())
+    }
+}
+
+/// Builds the runtime from configuration.
+pub fn build(config: &Config) -> Composition {
+    build_with_registry(config, build_registry(config))
+}
+
+fn build_with_registry(config: &Config, registry: EngineCatalog) -> Composition {
+    let routing = config.routing().clone();
+    let fallback = config.fallback().clone();
+    let engine_ids = registry.ids().into_iter().map(str::to_string).collect();
+    let (event_tx, event_rx) = mpsc::channel::<DomainEvent>(64);
+    let router = EngineSelector::new(Arc::new(registry), routing.clone(), fallback.clone())
+        .with_event_sink(event_tx);
+    Composition {
+        router,
+        engine_ids,
+        routing,
+        fallback,
+        events: event_rx,
+        task_ledger: None,
+        operation_ledger: None,
+        outbox: None,
+        reconciliation: None,
+        task_manager: None,
+        monitoring: None,
+        watchdog: None,
+        watchdog_feed: None,
+        health: None,
+        service: None,
+        operation_review_host: None,
+        signal_monitor: None,
+        notice_repository: None,
+        notice_metrics: None,
+        evolution_repository: None,
+        evolution_skill: None,
+        evolution_tool: None,
+        evolution_core: None,
+    }
+}
+
+/// Builds the runtime with durable persistence and runs startup reconciliation.
+///
+/// This is the only assembly point that touches the storage adapters. A reconciliation failure
+/// fails startup fail-closed (spec §12).
+pub async fn build_persistent(
+    config: &Config,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    build_persistent_with_core_source(config, None).await
+}
+
+/// Builds the persistent runtime with an explicit Core source checkout.
+///
+/// `None` selects the build-time workspace (the production default). The override exists for
+/// the composition tests and diagnostics only; it is not a configuration surface.
+pub async fn build_persistent_with_core_source(
+    config: &Config,
+    core_source_override: Option<&Path>,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    build_persistent_with_registry(config, build_registry(config), core_source_override).await
+}
+
+/// The `[evolution.core]` inputs once validated: the policy, the resolved primary checkout
+/// and the Worktree root. `None` when `[evolution]` is absent.
+struct CoreInputs {
+    policy: CorePolicy,
+    source: PathBuf,
+    worktree_root: PathBuf,
+}
+
+/// Validates the Core configuration and source checkout before anything persistent happens.
+///
+/// Enforcement point: an invalid policy, a missing checkout or a checkout whose `.git` is
+/// not a directory (a linked Worktree keeps a `.git` file and its metadata in the common
+/// directory, which the Worktree adapter does not read), or one Git does not recognize as
+/// a checkout root (an empty `.git` directory passes the directory check), fails with a
+/// configuration error that never carries the absolute path. Git itself not being runnable, or
+/// the working directory being unresolvable, is an environment failure: it fails with a
+/// precondition error (exit code 1) rather than blaming the configuration.
+fn preflight_core(
+    config: &Config,
+    core_source_override: Option<&Path>,
+) -> Result<Option<CoreInputs>, crate::contracts::errors::StorageError> {
+    preflight_core_with(
+        config,
+        core_source_override,
+        crate::adapters::worktree::git::git_output_classified,
+    )
+}
+
+fn preflight_core_with(
+    config: &Config,
+    core_source_override: Option<&Path>,
+    git_query: fn(
+        &Path,
+        &[&str],
+    ) -> Result<String, crate::adapters::worktree::git::GitCommandError>,
+) -> Result<Option<CoreInputs>, crate::contracts::errors::StorageError> {
+    let Some(evolution) = config.evolution() else {
+        return Ok(None);
+    };
+    fn invalid(reason: impl Into<String>) -> crate::contracts::errors::StorageError {
+        crate::contracts::errors::StorageError::InvalidConfiguration {
+            reason: reason.into(),
+        }
+    }
+    fn environment(reason: impl Into<String>) -> crate::contracts::errors::StorageError {
+        crate::contracts::errors::StorageError::PreconditionFailed {
+            reason: reason.into(),
+        }
+    }
+    let core = evolution.core();
+    // `CorePolicy::new` refuses a parent component (`../x`) that the config loader lets
+    // through, so its error is a typed one, never a panic.
+    let policy = CorePolicy::new(
+        core.allowed_paths().to_vec(),
+        core.gate_timeout_millis(),
+        core.worktree_retention_millis(),
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    // Both adapters hand this root to `git -C <source>`, and Git reads a relative path
+    // against the source checkout, not against the Runtime's working directory: a relative
+    // `data` would create the checkout inside the source repository. The root therefore
+    // reaches the adapters absolute only.
+    let worktree_root = std::env::current_dir()
+        .map(|cwd| cwd.join(config.data_dir()))
+        .map_err(|_| {
+            environment(
+                "[evolution] cannot resolve the data directory: the working directory is $NL                 not available",
+            )
+        })?
+        .join(evolution.worktree_root());
+    // The package sits at the workspace root, so the manifest directory is the workspace this
+    // binary was built from.
+    let source = core_source_override
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    // The adapters receive the resolved directory, never a path with `..`.
+    let root = std::fs::canonicalize(&source).map_err(|_| {
+        invalid(
+            "[evolution] requires a Git source checkout at the build-time workspace; \
+                     see docs/DEPLOYMENT.md",
+        )
+    })?;
+    if !root.join(".git").is_dir() {
+        return Err(invalid(
+            "[evolution] requires a primary Git checkout (.git directory) at the \
+                     build-time workspace; linked worktrees are not supported; see \
+                     docs/DEPLOYMENT.md",
+        ));
+    }
+    // Git's own view of the checkout: an empty `.git` directory passes the check above,
+    // and reconciliation would run before the first Worktree operation notices. The
+    // command runs with the adapter's isolated environment; the error text names neither
+    // directory.
+    let git_checkout = || -> Result<(), crate::contracts::errors::StorageError> {
+        let toplevel =
+            git_query(&root, &["rev-parse", "--show-toplevel"]).map_err(checkout_query_error)?;
+        let toplevel =
+            std::fs::canonicalize(record_value(&toplevel)).map_err(|_| checkout_error())?;
+
+        if toplevel != root {
+            return Err(checkout_error());
+        }
+        let git_dir =
+            git_query(&root, &["rev-parse", "--absolute-git-dir"]).map_err(checkout_query_error)?;
+        let git_dir =
+            std::fs::canonicalize(record_value(&git_dir)).map_err(|_| checkout_error())?;
+
+        if git_dir != root.join(".git") {
+            return Err(checkout_error());
+        }
+        Ok(())
+    };
+    git_checkout()?;
+    Ok(Some(CoreInputs {
+        policy,
+        source: root,
+        worktree_root,
+    }))
+}
+
+/// One output record of `rev-parse` without its line terminator. Only the terminator is
+/// removed: a checkout whose directory name ends in a space is valid and must resolve.
+fn record_value(output: &str) -> &str {
+    // Git terminates the record with LF on every supported platform; only Windows Git may
+    // emit CRLF. A name that itself ends in a carriage return is valid on Unix, so the CR
+    // is removed only together with the LF there.
+    let line = output.strip_suffix('\n').unwrap_or(output);
+    if cfg!(windows) {
+        line.strip_suffix('\r').unwrap_or(line)
+    } else {
+        line
+    }
+}
+
+/// Classifies one failed `rev-parse`: Git that cannot run is an environment failure (exit code
+/// 1); Git that ran and rejected the directory says the configured source is not a checkout
+/// (exit code 2).
+fn checkout_query_error(
+    error: crate::adapters::worktree::git::GitCommandError,
+) -> crate::contracts::errors::StorageError {
+    match error {
+        crate::adapters::worktree::git::GitCommandError::NotRunnable(_) => {
+            crate::contracts::errors::StorageError::PreconditionFailed {
+                reason: "git cannot be run against the [evolution] source checkout; Git must be \
+                         installed and executable; see docs/DEPLOYMENT.md"
+                    .to_string(),
+            }
+        }
+        crate::adapters::worktree::git::GitCommandError::Exited { .. } => checkout_error(),
+    }
+}
+
+fn checkout_error() -> crate::contracts::errors::StorageError {
+    crate::contracts::errors::StorageError::InvalidConfiguration {
+        reason: "[evolution] requires a primary Git checkout (.git directory) at the \
+                 build-time workspace that Git recognizes as the repository root; linked \
+                 worktrees are not supported; see docs/DEPLOYMENT.md"
+            .to_string(),
+    }
+}
+
+async fn build_persistent_with_registry(
+    config: &Config,
+    registry: EngineCatalog,
+    core_source_override: Option<&Path>,
+) -> Result<
+    (
+        Composition,
+        std::sync::Arc<crate::runtime::outbox_publisher::OutboxPublisher>,
+    ),
+    crate::contracts::errors::StorageError,
+> {
+    let mut composition = build_with_registry(config, registry);
+    config.notification_policy().validate().map_err(|error| {
+        crate::contracts::errors::StorageError::InvalidConfiguration {
+            reason: format!(
+                "invalid quiet gate configuration: {}: {}",
+                error.field(),
+                error.reason()
+            ),
+        }
+    })?;
+    let signal_sources = build_signal_sources(config)?;
+    let signal_timing = WatcherTiming::new(config.signal_poll_interval()).map_err(|error| {
+        crate::contracts::errors::StorageError::InvalidConfiguration {
+            reason: error.to_string(),
+        }
+    })?;
+    std::fs::create_dir_all(config.data_dir()).map_err(|error| {
+        crate::contracts::errors::StorageError::Unavailable {
+            reason: error.to_string(),
+        }
+    })?;
+    // The Core preflight runs before the ledger is opened: a missing or unusable checkout
+    // must fail startup before migration or reconciliation changes any persisted Task or
+    // approval (reconciliation prunes approvals of Tasks it suspends).
+    let core_inputs = preflight_core(config, core_source_override)?;
+    let pool = open(&config.database_path()).await?;
+    migration_delta_after_second_run(&pool).await?;
+    let reconciliation = SqliteStartupReconciliation::new(pool.clone());
+    reconciliation.startup_reconciliation().await?;
+    let notice_repository = Arc::new(SqliteNoticeRepository::new(pool.clone()));
+    let evolution_repository = Arc::new(SqliteEvolutionRepository::new(pool.clone()));
+    let evolution_skill = match config.evolution() {
+        Some(evolution) => {
+            // Every [evolution] configuration failure exits with the same code as Tool/Core.
+            let precondition = |error: crate::contracts::evolution_skill::SkillFileError| {
+                crate::contracts::errors::StorageError::InvalidConfiguration {
+                    reason: error.to_string(),
+                }
+            };
+            // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6).
+            let data_dir = config.data_dir();
+            let skills_dir = data_dir.join(evolution.skills_dir());
+            let audit_dir = data_dir.join(evolution.audit_repo_dir());
+            let audit_repo = AuditRepo::new(data_dir, &audit_dir).map_err(precondition)?;
+            let files = LocalSkillFiles::new(skills_dir, audit_repo).map_err(precondition)?;
+            Some(Arc::new(SkillPipeline::new(
+                evolution_repository.clone(),
+                Arc::new(files),
+            )))
+        }
+        None => None,
+    };
+    // `[evolution]` paths are stored relative to `data_dir` (RFC 0268 section 6). This is the
+    // only assembly of the Docker Sandbox adapter; without `[evolution]` nothing Tool exists.
+    let evolution_tool = config.evolution().map(|evolution| {
+        let tool = evolution.tool();
+        Arc::new(
+            ToolValidator::new(
+                evolution_repository.clone(),
+                Arc::new(DockerSandboxAdapter::new(TokioSandboxCommandRunner)),
+                config.data_dir(),
+                ToolLimits::new(
+                    tool.cpu_count(),
+                    tool.memory_bytes(),
+                    tool.process_limit(),
+                    tool.timeout_millis(),
+                ),
+            )
+            .with_registry_path(evolution.tools_registry()),
+        )
+    });
+    let recovered_notices = notice_repository
+        .reconcile_executing(system_epoch_millis() as i64)
+        .await?;
+    let notice_metrics = Arc::new(NoticeMetrics::default());
+    notice_metrics.record_unknown(recovered_notices);
+    let task_ledger = SqliteTaskLedger::new(pool.clone());
+    let task_manager = TaskManager::new(std::sync::Arc::new(task_ledger.clone()));
+    let watchdog_feed = TaskWatchdogFeed::new(64);
+    let watchdog = Arc::new(
+        TaskWatchdog::new(
+            Arc::new(task_ledger.clone()),
+            Duration::from_secs(5),
+            Duration::from_secs(300),
+        )
+        .with_timeout_sink(Arc::new(FeedSink(watchdog_feed.clone()))),
+    );
+    let health = Arc::new(StorageReadiness::new(Arc::new(task_manager.clone())));
+    let operation_ledger = SqliteOperationLedger::new(pool.clone());
+    let operation_review_repository = Arc::new(SqliteOperationReviewRepository::new(pool.clone()));
+    let operation_review_host =
+        Arc::new(OperationReviewHostService::new(operation_review_repository));
+    let resource_locks = SqliteResourceLockRepository::new(pool.clone());
+    let outbox = SqliteOutbox::new(pool.clone());
+    let publisher = std::sync::Arc::new(
+        OutboxPublisher::new(std::sync::Arc::new(outbox.clone()))
+            .with_timing(OUTBOX_PUBLISHER_TIMING)
+            .expect("outbox publisher timing is a valid constant"),
+    );
+    let signal_monitor = if signal_sources.is_empty() {
+        None
+    } else {
+        Some(Arc::new(
+            SignalMonitor::new(
+                signal_sources,
+                Arc::new(SqliteSignalRepository::new(pool.clone())),
+                signal_timing,
+                Arc::new(|| system_epoch_millis() as i64),
+            )
+            .map_err(
+                |error| crate::contracts::errors::StorageError::PreconditionFailed {
+                    reason: error.to_string(),
+                },
+            )?
+            .with_notice_gate(Arc::new(
+                NoticeGate::new(
+                    notice_repository.clone(),
+                    *config.notification_policy(),
+                    false,
+                    notice_metrics.clone(),
+                )
+                .map_err(|error| {
+                    crate::contracts::errors::StorageError::PreconditionFailed {
+                        reason: error.to_string(),
+                    }
+                })?,
+            )),
+        ))
+    };
+    // Phase 21 Core (RFC 0268 section 4): the only assembly of the Git Core Worktree adapter and
+    // the cargo gate runner, inside the same `[evolution]` guard. The Worktree root is
+    // relative to `data_dir`; the source checkout is the workspace this binary was built from
+    // (RFC 0268 section 6 has no setting for it). The scheduler re-acquires the Task's own
+    // declared resources on resume, so no additional resource is pinned here.
+    // Fail fast when `[evolution]` is configured: without a Git checkout the Core pipeline
+    // could never create a Worktree. `core_source_override` is a seam for the composition
+    // tests; production passes `None` and gets the build-time workspace.
+    let evolution_core = config
+        .evolution()
+        .zip(core_inputs.as_ref())
+        .map(
+            |(_, inputs)| -> Result<Arc<CoreStack>, crate::contracts::errors::StorageError> {
+                Ok(Arc::new(CorePipeline::new(
+                    evolution_repository.clone(),
+                    Arc::new(GitCoreWorktree::new(
+                        inputs.source.clone(),
+                        inputs.worktree_root.clone(),
+                    )),
+                    Arc::new(CargoGateRunner::default()),
+                    inputs.policy.clone(),
+                    Vec::new(),
+                    SqliteApprovalRepository::new(pool.clone()),
+                    task_ledger.clone(),
+                    resource_locks.clone(),
+                    GitWorktreeAdapter::new(inputs.source.clone(), inputs.worktree_root.clone()),
+                    operation_ledger.clone(),
+                    Arc::new(std::sync::Mutex::new(ScopedTokenManager::new())),
+                    Arc::new(|| system_epoch_millis() as i64) as Clock,
+                )))
+            },
+        )
+        .transpose()?;
+    let monitor = RuntimeStatusMonitor::new(
+        task_ledger.clone(),
+        resource_locks,
+        RuntimeQueue::new(Arc::new(EmptyRuntimeQueueState)),
+        composition.engine_ids.clone(),
+        vec![
+            composition.routing.chat().to_string(),
+            composition.routing.task().to_string(),
+        ],
+        composition
+            .fallback
+            .chat()
+            .into_iter()
+            .chain(composition.fallback.task())
+            .map(str::to_string)
+            .collect(),
+    )
+    .with_clock(Arc::new(system_epoch_millis));
+    composition.watchdog = Some(watchdog.clone());
+    composition.watchdog_feed = Some(watchdog_feed.clone());
+    composition.health = Some(health.clone());
+    // The main service ships no authenticator, so every trusted-host route fails closed. Wiring
+    // them anyway keeps the routes reachable and proves the rejection path is the one in force.
+    let retention_repository = Arc::new(SqliteRetentionOrchestrationRepository::new(pool.clone()));
+    let trusted_host_routes = crate::runtime::retention_orchestration_http::router(
+        TrustedHostAuthorizationExtractor::Unauthorized,
+        RetentionOrchestrationApi::new(RetentionOrchestrationHostService::new(
+            retention_repository.clone(),
+            retention_repository,
+        )),
+    );
+    let ingress = CancellationToken::new();
+    let monitor = Arc::new(monitor);
+    let router = ServiceRouter::new(
+        Arc::new(task_manager.clone()),
+        health.clone(),
+        process_identity(),
+    )
+    .with_runtime_status(monitor.clone())
+    .with_watchdog_feed(watchdog_feed, ingress.clone())
+    .with_trusted_host_routes(trusted_host_routes)
+    .with_inbox(notice_repository.clone())
+    .build();
+    composition.monitoring = Some(monitor);
+    let publisher_for_service = publisher.clone();
+    let mut service = ServiceLifecycle::new(router, health)
+        .with_ingress_shutdown(ingress)
+        .with_task(move |background| Box::pin(async move { watchdog.run(background).await }))
+        .with_task(move |background| {
+            Box::pin(async move { publisher_for_service.run(background).await })
+        });
+    if let Some(watcher) = signal_monitor.clone() {
+        service = service
+            .with_task(move |background| Box::pin(async move { watcher.run(background).await }));
+    }
+    composition.signal_monitor = signal_monitor;
+    composition.notice_repository = Some(notice_repository);
+    composition.notice_metrics = Some(notice_metrics);
+    composition.evolution_repository = Some(evolution_repository);
+    composition.evolution_skill = evolution_skill;
+    composition.evolution_tool = evolution_tool;
+    composition.evolution_core = evolution_core;
+    composition.service = Some(service);
+    composition.task_ledger = Some(task_ledger);
+    composition.task_manager = Some(task_manager);
+    composition.operation_ledger = Some(operation_ledger);
+    composition.operation_review_host = Some(operation_review_host);
+    composition.outbox = Some(outbox);
+    composition.reconciliation = Some(reconciliation);
+    Ok((composition, publisher))
+}
+
+fn build_signal_sources(
+    config: &Config,
+) -> Result<Vec<WatcherSource>, crate::contracts::errors::StorageError> {
+    config
+        .signal_sources()
+        .iter()
+        .map(|settings| match settings.kind {
+            crate::contracts::signals::SignalSourceKind::Directory => {
+                let limits = DirectoryLimits {
+                    max_files_per_poll: settings.max_files_per_poll,
+                    max_file_bytes: settings.max_file_bytes,
+                    max_total_bytes: settings.max_total_bytes,
+                    max_dir_entries_per_poll: settings.max_dir_entries_per_poll,
+                    max_depth: settings.max_depth,
+                };
+                DirectorySourceConfig::new(
+                    settings.id.as_str(),
+                    settings.root.as_deref().unwrap_or_default(),
+                    limits,
+                )
+                .and_then(DirectorySourceConfig::build)
+                .map(|source| {
+                    WatcherSource::blocking(
+                        settings.id.clone(),
+                        source.root().to_string(),
+                        Arc::new(source),
+                    )
+                    .with_urgency(settings.urgency())
+                })
+                .map_err(|error| signal_source_config_error(settings, error))
+            }
+            crate::contracts::signals::SignalSourceKind::Feed => {
+                let feed = FeedSourceConfig::new(
+                    settings.id.as_str(),
+                    settings.feed_url.as_deref().unwrap_or_default(),
+                    Some(settings.max_body_bytes),
+                )
+                .map_err(|error| signal_source_config_error(settings, error))?;
+                let transport = ReqwestTransport::new(Arc::new(ValidatingResolver::default()))
+                    .map_err(|error| signal_source_config_error(settings, error))?;
+                WatcherSource::new(
+                    settings.id.clone(),
+                    crate::contracts::signals::SignalSourceKind::Feed,
+                    None,
+                    Some(feed.feed_url().to_string()),
+                    Arc::new(FeedSource::new(feed, Arc::new(transport))),
+                )
+                .map_err(
+                    |error| crate::contracts::errors::StorageError::InvalidConfiguration {
+                        reason: error.to_string(),
+                    },
+                )
+                .map(|watcher| watcher.with_urgency(settings.urgency()))
+            }
+        })
+        .collect()
+}
+
+fn signal_source_config_error(
+    settings: &SignalSourceSettings,
+    error: crate::contracts::signals::SignalSourceError,
+) -> crate::contracts::errors::StorageError {
+    use crate::contracts::signals::SignalSourceError;
+    let (field, class) = match error {
+        SignalSourceError::InvalidConfig { field, .. } => (field, "invalid_config"),
+        SignalSourceError::ForbiddenTarget { .. } => ("feed_url", "forbidden_target"),
+        SignalSourceError::TooLarge { .. } => ("limits", "too_large"),
+        SignalSourceError::Timeout { .. } => ("transport", "timeout"),
+        SignalSourceError::Transport { .. } => ("transport", "transport"),
+        SignalSourceError::Malformed { .. } => ("source", "malformed"),
+        SignalSourceError::Cancelled => ("source", "cancelled"),
+    };
+    crate::contracts::errors::StorageError::InvalidConfiguration {
+        reason: format!("invalid signal source {}: {field}: {class}", settings.id),
+    }
+}
+
+/// Poll and retry cadence of the Outbox publisher (spec §16 Phase 18: bounded polling and
+/// bounded failure backoff; both stay far below the service shutdown budget so cancellation is
+/// observed promptly).
+const OUTBOX_PUBLISHER_TIMING: crate::runtime::outbox_publisher::PublisherTiming =
+    crate::runtime::outbox_publisher::PublisherTiming {
+        poll_interval: Duration::from_millis(500),
+        retry_backoff: Duration::from_millis(500),
+        max_backoff: Duration::from_secs(30),
+    };
+
+/// Engines this phase can offer.
+///
+/// The model-provider engine is a separate change; when it lands it is registered here and
+/// nothing else in the runtime has to change, because the router resolves engines by id.
+fn build_registry(config: &Config) -> EngineCatalog {
+    let mut registry = EngineCatalog::new();
+    for engine in registered_engines(config) {
+        // A duplicate or malformed id can only come from this file, so failing loudly is correct.
+        registry
+            .register(engine)
+            .expect("engines registered by the composition root must have unique valid ids");
+    }
+    registry
+}
+
+/// Concrete Engines available in this phase.
+///
+/// Every engine shares one permission handler: policy is a runtime-wide decision, not a per-engine
+/// one, so two engines cannot end up with different answers to the same tool-call question.
+///
+/// The model-provider engine is registered only when a provider was configured. Registering it
+/// unconditionally would make the chat Track's default engine resolve to something that cannot
+/// answer a single prompt; leaving it out keeps the failure honest ("not registered" instead of
+/// "no credentials" for a user who never configured one).
+fn registered_engines(config: &Config) -> Vec<Arc<dyn ExecutionEnginePort>> {
+    let permission: Arc<dyn PermissionHandler> = Arc::new(DenyAllTools);
+    let mut engines: Vec<Arc<dyn ExecutionEnginePort>> = preset::PRESETS
+        .iter()
+        .filter_map(
+            |preset| match preset.engine(config.data_dir(), permission.clone()) {
+                Ok(engine) => Some(Arc::new(engine) as Arc<dyn ExecutionEnginePort>),
+                Err(error) => {
+                    // A preset that cannot even be described is a bug in this file, not a user error,
+                    // but one broken preset must not take the other engine down with it.
+                    tracing::error!(
+                        engine = preset.engine_id,
+                        error = %error,
+                        "acp preset rejected by configuration validation"
+                    );
+                    None
+                }
+            },
+        )
+        .collect();
+
+    for (name, settings) in config.llms() {
+        let llm_config = llm_config_from(settings);
+        let engine_id = llm_engine_id(llm_config.provider_kind());
+        let engine_id = format!("{engine_id}:{name}");
+        let tools = Arc::new(crate::runtime::tool_ledger::LedgerBoundToolExecutor);
+        match ModelProviderEngine::new(engine_id, llm_config, Some(tools)) {
+            Ok(engine) => engines.push(Arc::new(engine)),
+            Err(error) => {
+                tracing::error!(error = %error, "model-provider engine rejected by validation");
+            }
+        }
+    }
+
+    engines
+}
+
+/// Turns the parsed settings into the adapter's own configuration.
+///
+/// The mapping lives here and only here: `bootstrap/config.rs` never sees an adapter type, and the
+/// adapter never sees an environment variable.
+fn llm_config_from(settings: &LlmSettings) -> LlmEngineConfig {
+    let provider = if settings.provider == "openai-compatible" {
+        ProviderKind::OpenAiCompatible
+    } else {
+        ProviderKind::OpenAi
+    };
+    let mut config =
+        LlmEngineConfig::new(settings.model.clone(), settings.base_url.clone()).provider(provider);
+    if let Some(name) = &settings.api_key_env {
+        config = config.api_key_env(name.clone());
+    }
+    config
+}
+
+/// Engine id for a configured provider.
+///
+/// The id names the dialect, not the vendor: the routing table can only pick an engine it can
+/// address, and "compatible" endpoints are not OpenAI whatever they imitate. The mapping lives in
+/// `kernel::routing` so the routing default computed at configuration time and the id registered
+/// here cannot drift apart.
+fn llm_engine_id(provider: ProviderKind) -> &'static str {
+    crate::kernel::routing::llm_engine_id(provider.as_str())
+}
+
+/// Wall clock in epoch milliseconds, so the status snapshot only reports unexpired leases.
+fn system_epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// Forwards Watchdog timeouts to the SSE feed; nothing but the Task identity crosses.
+struct FeedSink(TaskWatchdogFeed);
+
+impl crate::runtime::watchdog::TaskTimeoutSink for FeedSink {
+    fn timed_out(&self, task_id: &str) {
+        self.0.publish(TaskWatchdogEvent::timeout(task_id));
+    }
+}
+
+#[derive(Debug)]
+struct EmptyRuntimeQueueState;
+
+impl crate::runtime::status_monitor::RuntimeQueueState for EmptyRuntimeQueueState {
+    fn pending_submissions(&self) -> u64 {
+        0
+    }
+
+    fn queued(&self) -> u64 {
+        0
+    }
+
+    fn running(&self) -> u64 {
+        0
+    }
+
+    fn capacity(&self) -> [u64; 3] {
+        [6, 3, 1]
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::contracts::errors::{AgentError, ToolError};
+    use crate::contracts::events::AgentEvent;
+    use crate::contracts::models::EffortTier;
+    use crate::contracts::ports::{
+        AgentSession, SessionOptions, ToolCallOutcome, ToolCallRequest, ToolExecutor,
+    };
+    use crate::contracts::signals::{SignalRepository, SignalSourceId};
+
+    struct ProbeTool {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for ProbeTool {
+        async fn execute(&self, request: &ToolCallRequest) -> Result<ToolCallOutcome, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolCallOutcome {
+                ok: true,
+                output_json: request.arguments_json.clone(),
+            })
+        }
+    }
+
+    struct ProbeEngine {
+        calls: Arc<AtomicUsize>,
+        tool: Arc<ProbeTool>,
+    }
+
+    #[async_trait]
+    impl ExecutionEnginePort for ProbeEngine {
+        fn id(&self) -> &str {
+            "llm:signal-probe"
+        }
+
+        async fn create_session(
+            &self,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn AgentSession>, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(ProbeSession {
+                calls: self.calls.clone(),
+                tool: self.tool.clone(),
+            }))
+        }
+
+        async fn health_check(&self) -> Result<(), AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ProbeSession {
+        calls: Arc<AtomicUsize>,
+        tool: Arc<ProbeTool>,
+    }
+
+    #[async_trait]
+    impl AgentSession for ProbeSession {
+        fn session_id(&self) -> &str {
+            "signal-probe-session"
+        }
+
+        async fn prompt(
+            &self,
+            input: String,
+            event_tx: mpsc::Sender<AgentEvent>,
+        ) -> Result<String, AgentError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.tool
+                .execute(&ToolCallRequest {
+                    call_id: "probe".to_string(),
+                    normalized_name: "probe.call".to_string(),
+                    arguments_json: "{}".to_string(),
+                })
+                .await
+                .map_err(|error| AgentError::Protocol {
+                    reason: error.to_string(),
+                })?;
+            let _ = event_tx.send(AgentEvent::Completed).await;
+            Ok(input)
+        }
+
+        async fn set_effort(&self, _tier: EffortTier) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn cancel(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn signal_poll_never_calls_an_engine_or_tool() {
+        let data_directory = tempfile::TempDir::new().expect("tempdir");
+        let root = tempfile::TempDir::new().expect("root");
+        std::fs::write(root.path().join("entry.txt"), "external change").expect("write input");
+        let toml = format!(
+            "[[signal_sources]]\nid='docs'\nkind='directory'\nroot='{}'",
+            root.path().display()
+        );
+        let config = Config::new(data_directory.path())
+            .with_engines(
+                EngineRouting::new("llm:signal-probe", "llm:signal-probe"),
+                FallbackPolicy::default(),
+            )
+            .with_signal_sources_toml(&toml)
+            .expect("configuration");
+        let engine_calls = Arc::new(AtomicUsize::new(0));
+        let tool = Arc::new(ProbeTool {
+            calls: AtomicUsize::new(0),
+        });
+        let mut registry = EngineCatalog::new();
+        registry
+            .register(Arc::new(ProbeEngine {
+                calls: engine_calls.clone(),
+                tool: tool.clone(),
+            }))
+            .expect("probe engine");
+        let (mut composition, _publisher) = build_persistent_with_registry(&config, registry, None)
+            .await
+            .expect("persistent composition");
+        let service = composition
+            .service()
+            .expect("service")
+            .with_shutdown_timeout(Duration::from_secs(2))
+            .expect("shutdown timeout");
+        let shutdown = CancellationToken::new();
+        let server =
+            tokio::spawn(service.serve("127.0.0.1:0".parse().expect("bind"), shutdown.clone()));
+        let pool = crate::adapters::storage::sqlite::open(&config.database_path())
+            .await
+            .expect("open database");
+        let repository = SqliteSignalRepository::new(pool);
+        let source_id = SignalSourceId::new("docs").expect("source id");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state = repository
+                    .load_state(&source_id)
+                    .await
+                    .expect("load signal state");
+                if state.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("signal was not persisted");
+        assert_eq!(engine_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 0);
+        let routed = composition
+            .router()
+            .create_session(SessionOptions::default())
+            .await
+            .expect("probe routing");
+        assert_eq!(routed.engine_id(), "llm:signal-probe");
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        routed
+            .session
+            .prompt("probe".to_string(), event_tx)
+            .await
+            .expect("probe prompt");
+        assert_eq!(engine_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(tool.calls.load(Ordering::SeqCst), 1);
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("bounded service shutdown")
+            .expect("server task")
+            .expect("service shutdown");
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    /// Isolated fixture Git invocation: no inherited configuration or prompts.
+    fn fixture_git(root: &Path, args: &[&str]) {
+        let config = tempfile::NamedTempFile::new().expect("empty git config");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", config.path())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_AUTHOR_NAME", "octog")
+            .env("GIT_AUTHOR_EMAIL", "octog@example.com")
+            .env("GIT_COMMITTER_NAME", "octog")
+            .env("GIT_COMMITTER_EMAIL", "octog@example.com")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn preflight_resolves_a_relative_data_directory_to_an_absolute_worktree_root() {
+        // `git -C <source> worktree add <relative>` reads the path against the source
+        // checkout; the adapters must receive the Runtime's absolute data directory.
+        let base = tempfile::tempdir().expect("base tempdir");
+        let root = base.path().join("workspace");
+        std::fs::create_dir(&root).expect("mkdir");
+        fixture_git(&root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("README.md"), b"base\n").expect("write");
+        fixture_git(&root, &["add", "--all"]);
+        fixture_git(&root, &["commit", "-qm", "base", "--no-verify"]);
+        // A relative data directory outside every Git work tree: the loader only checks
+        // the resolved form, so the composition must hand the adapters that same form.
+        let depth = std::env::current_dir().expect("cwd").ancestors().count() - 1;
+        let mut data = PathBuf::new();
+        for _ in 0..depth {
+            data.push("..");
+        }
+        data.push("octog-preflight-relative-probe");
+        assert!(
+            data.is_relative(),
+            "fixture data directory must be relative"
+        );
+        let toml = format!(
+            "[evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
+             tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
+             [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
+             timeout_millis = 30000\n\
+             [evolution.core]\nstable_commit = \"{}\"\n\
+             allowed_paths = [\"src/runtime/\"]\n\
+             gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n",
+            "e".repeat(40)
+        );
+        let config = Config::new(&data)
+            .with_signal_sources_toml(&toml)
+            .expect("config");
+        let inputs = preflight_core(&config, Some(&root))
+            .expect("preflight")
+            .expect("core inputs");
+        let cwd = std::env::current_dir().expect("cwd");
+        assert_eq!(
+            inputs.worktree_root,
+            cwd.join(&data).join("worktrees"),
+            "the worktree root is the data directory resolved against the Runtime"
+        );
+        assert!(
+            !inputs.worktree_root.starts_with(&root),
+            "the worktree root must never fall inside the source checkout"
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_a_non_checkout_path_as_a_configuration_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = evolution_config(dir.path());
+        // An existing directory without `.git`: a configured source that is not a checkout.
+        let empty = dir.path().join("not-a-checkout");
+        std::fs::create_dir(&empty).expect("mkdir");
+        let error = preflight_core_with(&config, Some(&empty), unreachable_git)
+            .err()
+            .expect("not a checkout");
+        assert!(
+            matches!(
+                error,
+                crate::contracts::errors::StorageError::InvalidConfiguration { .. }
+            ),
+            "{error:?}"
+        );
+        // `.git` as a file (a linked worktree) is a configuration error too; the git seam
+        // proves it is classified before Git is ever consulted.
+        std::fs::write(empty.join(".git"), b"gitdir: elsewhere").expect("write .git");
+        let error = preflight_core_with(&config, Some(&empty), unreachable_git)
+            .err()
+            .expect("linked worktree");
+        assert!(
+            matches!(
+                error,
+                crate::contracts::errors::StorageError::InvalidConfiguration { .. }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn preflight_reports_git_that_cannot_run_as_an_environment_failure() {
+        let base = tempfile::tempdir().expect("base tempdir");
+        let root = base.path().join("workspace");
+        std::fs::create_dir(&root).expect("mkdir");
+        fixture_git(&root, &["init", "-q", "-b", "main"]);
+        let config = evolution_config(base.path());
+        let failing = |_: &Path, _: &[&str]| -> Result<String, GitCommandError> {
+            Err(GitCommandError::NotRunnable(std::io::Error::other(
+                "git is not installed",
+            )))
+        };
+        let error = preflight_core_with(&config, Some(&root), failing)
+            .err()
+            .expect("git missing");
+        assert!(
+            matches!(
+                error,
+                crate::contracts::errors::StorageError::PreconditionFailed { .. }
+            ),
+            "{error:?}"
+        );
+        // Git ran and rejected the directory (an empty `.git` directory passes the shape
+        // check): a configuration error, so a non-checkout still exits with 2.
+        let exited = |_: &Path, _: &[&str]| -> Result<String, GitCommandError> {
+            Err(GitCommandError::Exited {
+                stderr_summary: "fatal: not a git repository".to_string(),
+            })
+        };
+        let empty = base.path().join("empty-git");
+        std::fs::create_dir_all(empty.join(".git")).expect("mkdir .git");
+        let error = preflight_core_with(&config, Some(&empty), exited)
+            .err()
+            .expect("git rejected the directory");
+        assert!(
+            matches!(
+                error,
+                crate::contracts::errors::StorageError::InvalidConfiguration { .. }
+            ),
+            "{error:?}"
+        );
+    }
+
+    use crate::adapters::worktree::git::GitCommandError;
+    fn unreachable_git(_: &Path, _: &[&str]) -> Result<String, GitCommandError> {
+        panic!("git must not be consulted before the checkout shape is accepted")
+    }
+
+    fn evolution_config(data_dir: &Path) -> Config {
+        let toml = "[evolution]\nskills_dir = \"skills\"\naudit_repo_dir = \"evolution-audit\"\n\
+             tools_registry = \"tools/registry.json\"\nworktree_root = \"worktrees\"\n\
+             [evolution.tool]\ncpu_count = 1\nmemory_bytes = 268435456\nprocess_limit = 64\n\
+             timeout_millis = 30000\n\
+             [evolution.core]\nstable_commit = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
+             allowed_paths = [\"src/runtime/\"]\n\
+             gate_timeout_millis = 1800000\nworktree_retention_millis = 604800000\n";
+        Config::new(data_dir)
+            .with_signal_sources_toml(toml)
+            .expect("config")
+    }
+}

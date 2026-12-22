@@ -1,0 +1,6 @@
+architecture check failed: 4 violation(s)
+
+  - crates/octog-core/src/lib.rs:2: `src root` must not depend on `domain` — the crate root (lib.rs / main.rs) only declares modules and starts the program; it carries no business logic.
+  - crates/octog-core/src/lib.rs:2: `src root` must not depend on `kernel` — the crate root (lib.rs / main.rs) only declares modules and starts the program; it carries no business logic.
+  - crates/octog-core/src/lib.rs:2: `src root` must not depend on `runtime` — the crate root (lib.rs / main.rs) only declares modules and starts the program; it carries no business logic.
+  - crates/octog-core/src/lib.rs:2: `src root` must not depend on `adapters` — the crate root (lib.rs / main.rs) only declares modules and starts the program; it carries no business logic.

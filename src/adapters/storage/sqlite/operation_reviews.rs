@@ -1,0 +1,240 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! SQLite adapter that fuses human Operation review with Task closure.
+//!
+//! Reviews are append-only and are accepted only while the uncertain execution fact is
+//! still unresolved. The `BEGIN IMMEDIATE` transaction keeps the review audit, Operation
+//! review status, Task state transition, Task event, Outbox record and release of locks,
+//! approvals and sandbox tickets all-or-nothing.
+
+use sqlx::SqlitePool;
+
+use crate::contracts::errors::StorageError;
+use crate::contracts::models::{OperationReviewOutcome, OperationReviewStatus, TaskId, TaskStatus};
+use crate::contracts::ports::{OperationReviewRepository, OperationReviewRequest};
+use crate::domain::task_fsm::is_allowed;
+
+use super::{begin_immediate, busy_as_conflict};
+
+fn rejected(reason: String) -> StorageError {
+    StorageError::OperationReviewRejected { reason }
+}
+
+async fn next_event_seq(
+    tx: &mut sqlx::SqliteConnection,
+    task_id: &TaskId,
+) -> Result<i64, StorageError> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?",
+    )
+    .bind(task_id.as_str())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(busy_as_conflict)
+}
+
+/// SQLite Operation review repository: one atomic human-review closure transaction.
+#[derive(Debug, Clone)]
+pub struct SqliteOperationReviewRepository {
+    pool: SqlitePool,
+}
+
+impl SqliteOperationReviewRepository {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl OperationReviewRepository for SqliteOperationReviewRepository {
+    async fn submit(&self, review: OperationReviewRequest) -> Result<(), StorageError> {
+        let now = i64::try_from(review.reviewed_at_millis).map_err(|_| {
+            rejected("reviewed_at_millis exceeds the SQLite integer range".to_string())
+        })?;
+        let task_status = match review.outcome {
+            OperationReviewOutcome::ConfirmedSuccess => TaskStatus::Queued,
+            OperationReviewOutcome::ConfirmedFailure | OperationReviewOutcome::ManuallyClosed => {
+                TaskStatus::Cancelled
+            }
+        };
+
+        let mut tx = begin_immediate(&self.pool).await?;
+        let operation = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT task_id, status, review_status
+             FROM operations
+             WHERE id = ? AND task_id = ?",
+        )
+        .bind(review.operation_id.as_str())
+        .bind(review.task_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        let Some((stored_task_id, operation_status, review_status)) = operation else {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(format!(
+                "operation {} is not owned by task {}",
+                review.operation_id, review.task_id
+            )));
+        };
+
+        if operation_status != "Unknown"
+            || review_status != OperationReviewStatus::Unreviewed.as_str()
+        {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(format!(
+                "operation {} is not an unreviewed Unknown operation",
+                review.operation_id
+            )));
+        }
+        let task_status_text =
+            sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ? AND status = ?")
+                .bind(stored_task_id.as_str())
+                .bind(TaskStatus::NeedsHumanCheck.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(busy_as_conflict)?;
+
+        let Some(task_status_text) = task_status_text else {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(format!(
+                "task {} is not NeedsHumanCheck",
+                review.task_id
+            )));
+        };
+
+        let task_id = TaskId::new(stored_task_id);
+        let actual_task_status = TaskStatus::parse(&task_status_text).ok_or_else(|| {
+            rejected(format!(
+                "task {} has an unrecognized status {}",
+                task_id, task_status_text
+            ))
+        })?;
+        if !is_allowed(actual_task_status, task_status) {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(format!(
+                "task {} cannot transition from {} to {}",
+                task_id,
+                actual_task_status.as_str(),
+                task_status.as_str()
+            )));
+        }
+
+        let reviewed = sqlx::query(
+            "UPDATE operations
+             SET review_status = ?
+             WHERE id = ? AND task_id = ? AND status = 'Unknown'
+               AND review_status = ?",
+        )
+        .bind(review.outcome.as_str())
+        .bind(review.operation_id.as_str())
+        .bind(review.task_id.as_str())
+        .bind(OperationReviewStatus::Unreviewed.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?
+        .rows_affected();
+        if reviewed != 1 {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(format!(
+                "operation {} changed during review",
+                review.operation_id
+            )));
+        }
+
+        let inserted = sqlx::query(
+            "INSERT INTO operation_reviews
+             (review_id, operation_id, reviewer, reviewed_at, review_outcome, evidence_type, evidence_ref)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(review.review_id.as_str())
+        .bind(review.operation_id.as_str())
+        .bind(&review.reviewer)
+        .bind(now)
+        .bind(review.outcome.as_str())
+        .bind(review.evidence_type.as_str())
+        .bind(&review.evidence_ref)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(busy_as_conflict(error));
+        }
+
+        let event_kind = format!("operation_review_{}", review.outcome.as_str());
+        let event_payload = serde_json::json!({
+            "operation_id": review.operation_id.as_str(),
+            "review_id": review.review_id.as_str(),
+            "reviewer": review.reviewer,
+            "outcome": review.outcome.as_str(),
+            "evidence_type": review.evidence_type.as_str(),
+            "evidence_ref": review.evidence_ref,
+        })
+        .to_string();
+        let event_seq = next_event_seq(&mut tx, &task_id).await?;
+        sqlx::query(
+            "INSERT INTO task_events (task_id, seq, kind, payload, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(task_id.as_str())
+        .bind(event_seq)
+        .bind(&event_kind)
+        .bind(&event_payload)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        let outbox_event_id = format!("operation-review-{}", review.review_id.as_str());
+        sqlx::query(
+            "INSERT INTO outbox (event_id, topic, payload, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&outbox_event_id)
+        .bind("task.operation_review")
+        .bind(&event_payload)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?;
+
+        let moved = sqlx::query(
+            "UPDATE tasks
+             SET status = ?, updated_at = ?
+             WHERE id = ? AND status = ?",
+        )
+        .bind(task_status.as_str())
+        .bind(now)
+        .bind(task_id.as_str())
+        .bind(actual_task_status.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(busy_as_conflict)?
+        .rows_affected();
+        if moved != 1 {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(format!("task {} changed during review", task_id)));
+        }
+
+        sqlx::query("DELETE FROM sandbox_tickets WHERE approval_id IN (SELECT id FROM approvals WHERE task_id = ?)")
+            .bind(task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+        sqlx::query("DELETE FROM approvals WHERE task_id = ?")
+            .bind(task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+        sqlx::query("DELETE FROM resource_locks WHERE owner_task_id = ?")
+            .bind(task_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(busy_as_conflict)?;
+
+        tx.commit().await.map_err(busy_as_conflict)?;
+        Ok(())
+    }
+}

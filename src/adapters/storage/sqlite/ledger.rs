@@ -1,0 +1,981 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! SQLite implementations of the task ledger, operations ledger, outbox and startup
+//! reconciliation. Every write path uses `BEGIN IMMEDIATE` and keeps all related records in
+//! one transaction; transaction handles never escape this module.
+
+use sqlx::SqlitePool;
+
+use crate::contracts::errors::StorageError;
+use crate::contracts::models::{AttemptId, OperationId, TaskId, TaskStatus};
+use crate::contracts::ports::{
+    CommittedTaskTransition, CreateTaskRequest, OperationCompletion, OperationExecutionRequest,
+    OperationRecord, OperationRepository, OutboxMessage, OutboxRepository, ReconciliationReport,
+    StartupReconciliation, StoredTaskEvent, TICKET_TTL_MILLIS, TaskRecord, TaskRepository,
+    TaskTransition,
+};
+use crate::domain::task_fsm::is_allowed;
+
+use super::{begin_immediate, busy_as_conflict};
+
+fn unavailable(error: impl std::fmt::Display) -> StorageError {
+    StorageError::Unavailable {
+        reason: error.to_string(),
+    }
+}
+
+fn map_row(error: sqlx::Error) -> StorageError {
+    match error {
+        sqlx::Error::RowNotFound => StorageError::NotFound {
+            entity: "row".to_string(),
+            id: String::new(),
+        },
+        sqlx::Error::Database(ref database_error) if database_error.is_unique_violation() => {
+            StorageError::Conflict {
+                resource: "ledger unique constraint".to_string(),
+            }
+        }
+        _ => busy_as_conflict(error),
+    }
+}
+
+async fn insert_task_if_missing(
+    tx: &mut sqlx::SqliteConnection,
+    task_id: &TaskId,
+    status: &str,
+    now: i64,
+) -> Result<(), StorageError> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO tasks (id, status, updated_at, created_at) \
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(task_id.as_str())
+    .bind(status)
+    .bind(now)
+    .bind(now)
+    .execute(tx)
+    .await
+    .map_err(map_row)?;
+    Ok(())
+}
+
+async fn next_event_seq(
+    tx: &mut sqlx::SqliteConnection,
+    task_id: &TaskId,
+) -> Result<i64, StorageError> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM task_events WHERE task_id = ?",
+    )
+    .bind(task_id.as_str())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_row)
+}
+
+async fn write_event(
+    tx: &mut sqlx::SqliteConnection,
+    task_id: &TaskId,
+    kind: &str,
+    payload: &str,
+    now: i64,
+) -> Result<i64, StorageError> {
+    let seq = next_event_seq(tx, task_id).await?;
+    sqlx::query(
+        "INSERT INTO task_events (task_id, seq, kind, payload, created_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(task_id.as_str())
+    .bind(seq)
+    .bind(kind)
+    .bind(payload)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_row)?;
+    Ok(seq)
+}
+
+async fn write_outbox(
+    tx: &mut sqlx::SqliteConnection,
+    event_id: Option<&str>,
+    topic: Option<&str>,
+    payload: &str,
+    now: i64,
+) -> Result<(), StorageError> {
+    if let (Some(event_id), Some(topic)) = (event_id, topic) {
+        sqlx::query(
+            "INSERT INTO outbox (event_id, topic, payload, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(event_id)
+        .bind(topic)
+        .bind(payload)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+    }
+    Ok(())
+}
+
+/// SQLite task ledger: one atomic state change plus event plus outbox record.
+#[derive(Debug, Clone)]
+pub struct SqliteTaskLedger {
+    pool: SqlitePool,
+}
+
+impl SqliteTaskLedger {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskRepository for SqliteTaskLedger {
+    async fn commit_transition(
+        &self,
+        transition: TaskTransition,
+    ) -> Result<CommittedTaskTransition, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let timestamp_millis = i64::try_from(transition.timestamp_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "transition timestamp_millis exceeds the SQLite integer range".to_string(),
+            }
+        })?;
+        insert_task_if_missing(
+            &mut tx,
+            &transition.task_id,
+            transition.from.as_str(),
+            timestamp_millis,
+        )
+        .await?;
+        let stored_status =
+            sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ?")
+                .bind(transition.task_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_row)?;
+        let stored_status =
+            TaskStatus::parse(&stored_status).ok_or_else(|| StorageError::Corrupt {
+                reason: format!(
+                    "task {} has an unrecognized status {}",
+                    transition.task_id, stored_status
+                ),
+            })?;
+        if !is_allowed(stored_status, transition.to) {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "task {} cannot transition from {} to {}",
+                    transition.task_id, stored_status, transition.to
+                ),
+            });
+        }
+        if stored_status != transition.from {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!(
+                    "task {} transition from {}",
+                    transition.task_id, transition.from
+                ),
+            });
+        }
+        if transition.to != TaskStatus::NeedsHumanCheck {
+            let unreviewed = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? \
+                 AND status = 'Unknown' AND review_status = 'Unreviewed')",
+            )
+            .bind(transition.task_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            if unreviewed == 1 {
+                tx.rollback().await.map_err(unavailable)?;
+                return Err(StorageError::PreconditionFailed {
+                    reason: format!(
+                        "task {} has an unreviewed Unknown operation and may move only to NeedsHumanCheck",
+                        transition.task_id
+                    ),
+                });
+            }
+        }
+        if stored_status == TaskStatus::NeedsHumanCheck && transition.to == TaskStatus::Queued {
+            let not_confirmed_success = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? \
+                 AND status = 'Unknown' AND review_status != 'ConfirmedSuccess')",
+            )
+            .bind(transition.task_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            if not_confirmed_success == 1 {
+                tx.rollback().await.map_err(unavailable)?;
+                return Err(StorageError::PreconditionFailed {
+                    reason: format!(
+                        "task {} cannot return to Queued without a ConfirmedSuccess review",
+                        transition.task_id
+                    ),
+                });
+            }
+        }
+        if transition.to.is_terminal() {
+            let executing = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? AND status = 'Executing')",
+            )
+            .bind(transition.task_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            if executing == 1 {
+                tx.rollback().await.map_err(unavailable)?;
+                return Err(StorageError::PreconditionFailed {
+                    reason: format!(
+                        "task {} has an Executing operation and cannot reach a terminal status",
+                        transition.task_id
+                    ),
+                });
+            }
+        }
+        let moved =
+            sqlx::query("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?")
+                .bind(transition.to.as_str())
+                .bind(timestamp_millis)
+                .bind(transition.task_id.as_str())
+                .bind(transition.from.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_row)?
+                .rows_affected();
+        if moved != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!(
+                    "task {} transition from {}",
+                    transition.task_id, transition.from
+                ),
+            });
+        }
+        let event_seq = write_event(
+            &mut tx,
+            &transition.task_id,
+            &transition.event_kind,
+            &transition.event_payload,
+            timestamp_millis,
+        )
+        .await?;
+        write_outbox(
+            &mut tx,
+            Some(&transition.outbox_event_id),
+            Some(&transition.outbox_topic),
+            &transition.event_payload,
+            timestamp_millis,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(CommittedTaskTransition {
+            event_seq: event_seq as u64,
+        })
+    }
+
+    async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let created_at_millis = i64::try_from(task.created_at_millis).map_err(|_| {
+            StorageError::PreconditionFailed {
+                reason: "created_at_millis exceeds the SQLite integer range".to_string(),
+            }
+        })?;
+        let inserted = sqlx::query(
+            "INSERT INTO tasks (id, status, updated_at, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(task.task_id.as_str())
+        .bind(task.status.as_str())
+        .bind(created_at_millis)
+        .bind(created_at_millis)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if inserted.rows_affected() != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("task {}", task.task_id),
+            });
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(TaskRecord {
+            task_id: task.task_id,
+            status: task.status,
+            created_at_millis: task.created_at_millis,
+            updated_at_millis: task.created_at_millis,
+        })
+    }
+
+    async fn get(&self, task_id: &TaskId) -> Result<TaskRecord, StorageError> {
+        let row = sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT id, status, created_at, updated_at FROM tasks WHERE id = ?",
+        )
+        .bind(task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        match row {
+            Some(row) => task_record(row),
+            None => Err(not_found(task_id)),
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<TaskRecord>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT id, status, created_at, updated_at FROM tasks \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        rows.into_iter().map(task_record).collect()
+    }
+
+    async fn latest_event(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<StoredTaskEvent>, StorageError> {
+        let event = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT seq, kind, payload FROM task_events WHERE task_id = ? \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(event.map(|(seq, kind, payload)| StoredTaskEvent {
+            seq: u64::try_from(seq).unwrap_or(u64::MAX),
+            kind,
+            payload,
+        }))
+    }
+
+    async fn attempt_session(
+        &self,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+    ) -> Result<Option<String>, StorageError> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT session_id FROM attempts WHERE id = ? AND task_id = ?",
+        )
+        .bind(attempt_id.as_str())
+        .bind(task_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)
+    }
+}
+
+fn task_record(
+    (id, status, created_at, updated_at): (String, String, i64, i64),
+) -> Result<TaskRecord, StorageError> {
+    let status = TaskStatus::parse(&status).ok_or_else(|| StorageError::Corrupt {
+        reason: format!("task {id} has unknown status '{status}'"),
+    })?;
+    if updated_at < 0 || created_at < 0 {
+        return Err(StorageError::Corrupt {
+            reason: format!("task {id} has a negative timestamp"),
+        });
+    }
+    Ok(TaskRecord {
+        task_id: TaskId::new(id),
+        status,
+        created_at_millis: created_at as u64,
+        updated_at_millis: updated_at as u64,
+    })
+}
+
+fn not_found(task_id: &TaskId) -> StorageError {
+    StorageError::NotFound {
+        entity: "task".to_string(),
+        id: task_id.to_string(),
+    }
+}
+
+/// SQLite operations ledger implementing the fused external-call transaction.
+#[derive(Debug, Clone)]
+pub struct SqliteOperationLedger {
+    pool: SqlitePool,
+}
+
+impl SqliteOperationLedger {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl OperationRepository for SqliteOperationLedger {
+    async fn create(
+        &self,
+        operation: OperationRecord,
+        idempotency_key: String,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        insert_task_if_missing(
+            &mut tx,
+            &operation.task_id,
+            "running",
+            operation.created_at_millis as i64,
+        )
+        .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO operations
+             (id, task_id, attempt_id, status, args_hash, tool_name, idempotency_key, created_at)
+             VALUES (?, ?, ?, 'Pending', ?, ?, ?, ?)",
+        )
+        .bind(operation.operation_id.as_str())
+        .bind(operation.task_id.as_str())
+        .bind(operation.attempt_id.as_str())
+        .bind(operation.args_hash.as_str())
+        .bind(operation.tool_name.as_str())
+        .bind(&idempotency_key)
+        .bind(operation.created_at_millis as i64)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(map_row(error));
+        }
+        tx.commit().await.map_err(unavailable)
+    }
+
+    async fn claim(&self, operation_id: &OperationId) -> Result<(), StorageError> {
+        let claimed = sqlx::query(
+            "UPDATE operations
+             SET status = 'Executing', claimed_at = ?, completed_at = NULL
+             WHERE id = ? AND status = 'Pending'",
+        )
+        .bind(0_i64)
+        .bind(operation_id.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if claimed != 1 {
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("operation {operation_id} is not Pending"),
+            });
+        }
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        operation_id: &OperationId,
+        result_json: String,
+        completed_at_millis: u64,
+    ) -> Result<(), StorageError> {
+        let completed = sqlx::query(
+            "UPDATE operations
+             SET status = 'Succeeded', result = ?, completed_at = ?
+             WHERE id = ? AND status = 'Executing'",
+        )
+        .bind(result_json)
+        .bind(completed_at_millis as i64)
+        .bind(operation_id.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if completed != 1 {
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("operation {operation_id} is not Executing"),
+            });
+        }
+        Ok(())
+    }
+
+    async fn find_by_idempotency_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<OperationRecord>, StorageError> {
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<i64>,
+            ),
+        >(
+            "SELECT id, task_id, attempt_id, status, args_hash, result, completed_at
+             FROM operations
+             WHERE idempotency_key = ?",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(row.map(
+            |(id, task_id, attempt_id, status, args_hash, result, completed_at)| OperationRecord {
+                operation_id: OperationId::new(id),
+                task_id: TaskId::new(task_id),
+                attempt_id: AttemptId::new(attempt_id),
+                tool_name: String::new(),
+                args_hash,
+                status,
+                result_json: result,
+                created_at_millis: 0,
+                claimed_at_millis: None,
+                completed_at_millis: completed_at.map(|value| value as u64),
+            },
+        ))
+    }
+
+    async fn begin_execution(
+        &self,
+        request: OperationExecutionRequest,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = request.timestamp_millis as i64;
+        let running = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND status = 'running')",
+        )
+        .bind(request.operation.task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if running != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("task {} is not Running", request.operation.task_id),
+            });
+        }
+        let operation = &request.operation;
+        let ticket_id = request.ticket_id.as_str();
+        let approval_id = request.approval_id.as_str();
+        let network = i64::from(request.allow_network);
+        // An empty binding field can never name an exact call.
+        if ticket_id.is_empty()
+            || operation.task_id.as_str().is_empty()
+            || operation.attempt_id.as_str().is_empty()
+            || approval_id.is_empty()
+            || operation.operation_id.as_str().is_empty()
+            || request.session_id.is_empty()
+            || operation.tool_name.is_empty()
+            || operation.args_hash.is_empty()
+            || request.workdir.is_empty()
+            || request.snapshot_hash.is_empty()
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "execution request for ticket {ticket_id} has an empty binding field"
+                ),
+            });
+        }
+        // The persisted approval is the source of truth for what was approved.
+        let approval = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT task_id, attempt_id, status, snapshot_hash FROM approvals WHERE id = ?",
+        )
+        .bind(approval_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let Some((approval_task, approval_attempt, approval_status, approval_snapshot)) = approval
+        else {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::NotFound {
+                entity: "approval".to_string(),
+                id: approval_id.to_string(),
+            });
+        };
+        let approval_problem = if approval_status != "approved" {
+            Some(format!(
+                "approval {approval_id} is {approval_status}, not approved"
+            ))
+        } else if approval_task != operation.task_id.as_str()
+            || approval_attempt != operation.attempt_id.as_str()
+        {
+            Some(format!(
+                "approval {approval_id} does not belong to task {} attempt {}",
+                operation.task_id, operation.attempt_id
+            ))
+        } else if approval_snapshot != request.snapshot_hash {
+            Some(format!(
+                "approval {approval_id} snapshot does not match the request"
+            ))
+        } else {
+            None
+        };
+        if approval_status == "consumed" {
+            // Already spent by an earlier execution; the conditional update below stays as the
+            // in-transaction guard for races this read cannot see.
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("approval {approval_id} already consumed"),
+            });
+        }
+        if let Some(reason) = approval_problem {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed { reason });
+        }
+        let attempt_session = sqlx::query_scalar::<_, String>(
+            "SELECT session_id FROM attempts WHERE id = ? AND task_id = ?",
+        )
+        .bind(operation.attempt_id.as_str())
+        .bind(operation.task_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if attempt_session.as_deref() != Some(request.session_id.as_str()) {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "session does not match attempt {} of task {}",
+                    operation.attempt_id, operation.task_id
+                ),
+            });
+        }
+        // Issue and consume the ticket here. A row with this id may never pre-exist: a replay
+        // or a legacy row is rejected, never overwritten.
+        let issued = sqlx::query(
+            "INSERT INTO sandbox_tickets
+             (id, approval_id, attempt_id, task_id, operation_id, session_id, tool_name,
+              args_hash, workdir, snapshot_hash, allow_network, binding_version,
+              expires_at, consumed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        )
+        .bind(ticket_id)
+        .bind(approval_id)
+        .bind(operation.attempt_id.as_str())
+        .bind(operation.task_id.as_str())
+        .bind(operation.operation_id.as_str())
+        .bind(&request.session_id)
+        .bind(&operation.tool_name)
+        .bind(&operation.args_hash)
+        .bind(&request.workdir)
+        .bind(&request.snapshot_hash)
+        .bind(network)
+        .bind(now.saturating_add(TICKET_TTL_MILLIS as i64))
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = issued {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(match map_row(error) {
+                StorageError::Conflict { .. } => StorageError::Conflict {
+                    resource: format!("sandbox ticket {ticket_id} already issued"),
+                },
+                other => other,
+            });
+        }
+        // An approval authorizes exactly one execution (spec section 10.3 step 2): advance it
+        // in the same transaction so a different ticket/operation cannot reuse it.
+        let consumed = sqlx::query(
+            "UPDATE approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'",
+        )
+        .bind(approval_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if consumed != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::Conflict {
+                resource: format!("approval {approval_id} already consumed"),
+            });
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO operations
+             (id, task_id, attempt_id, status, args_hash, tool_name, idempotency_key, claimed_at, created_at)
+             VALUES (?, ?, ?, 'Pending', ?, ?, ?, NULL, ?)",
+        )
+        .bind(request.operation.operation_id.as_str())
+        .bind(request.operation.task_id.as_str())
+            .bind(request.operation.attempt_id.as_str())
+        .bind(request.operation.args_hash.as_str())
+        .bind(request.operation.tool_name.as_str())
+        .bind(&request.idempotency_key)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(map_row(error));
+        }
+        let claimed = sqlx::query(
+            "UPDATE operations
+             SET status = 'Executing', claimed_at = ?
+             WHERE id = ? AND status = 'Pending'",
+        )
+        .bind(now)
+        .bind(request.operation.operation_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if claimed != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "operation {} is not claimable",
+                    request.operation.operation_id
+                ),
+            });
+        }
+        write_event(
+            &mut tx,
+            &request.operation.task_id,
+            &request.event_kind,
+            &request.event_payload,
+            now,
+        )
+        .await?;
+        write_outbox(
+            &mut tx,
+            request.outbox_event_id.as_deref(),
+            request.outbox_topic.as_deref(),
+            &request.event_payload,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)
+    }
+
+    async fn complete_execution(
+        &self,
+        completion: OperationCompletion,
+    ) -> Result<(), StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let now = completion.timestamp_millis as i64;
+        let task_id: String = sqlx::query_scalar("SELECT task_id FROM operations WHERE id = ?")
+            .bind(completion.operation_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+        let updated = sqlx::query(
+            "UPDATE operations
+             SET status = ?, result = ?, completed_at = ?
+             WHERE id = ? AND status = 'Executing'",
+        )
+        .bind(completion.outcome.as_str())
+        .bind(&completion.result_json)
+        .bind(now)
+        .bind(completion.operation_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected();
+        if updated != 1 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("operation {} is not Executing", completion.operation_id),
+            });
+        }
+        let task_id = TaskId::new(task_id);
+        write_event(
+            &mut tx,
+            &task_id,
+            &completion.event_kind,
+            &completion.event_payload,
+            now,
+        )
+        .await?;
+        write_outbox(
+            &mut tx,
+            completion.outbox_event_id.as_deref(),
+            completion.outbox_topic.as_deref(),
+            &completion.event_payload,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)
+    }
+}
+
+/// SQLite outbox with at-least-once delivery.
+#[derive(Debug, Clone)]
+pub struct SqliteOutbox {
+    pool: SqlitePool,
+}
+
+impl SqliteOutbox {
+    /// Builds the adapter over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboxRepository for SqliteOutbox {
+    async fn append(&self, message: OutboxMessage) -> Result<(), StorageError> {
+        sqlx::query(
+            "INSERT INTO outbox (event_id, topic, payload, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(message.event_id)
+        .bind(message.topic)
+        .bind(message.payload)
+        .bind(message.created_at_millis as i64)
+        .execute(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(())
+    }
+
+    async fn pending(&self) -> Result<Vec<OutboxMessage>, StorageError> {
+        let rows = sqlx::query_as::<_, (String, String, String, i64)>(
+            "SELECT event_id, topic, payload, created_at FROM outbox
+             WHERE published_at IS NULL ORDER BY created_at, event_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_row)?;
+        Ok(rows
+            .into_iter()
+            .map(|(event_id, topic, payload, created_at)| OutboxMessage {
+                event_id,
+                topic,
+                payload,
+                created_at_millis: created_at as u64,
+            })
+            .collect())
+    }
+
+    async fn mark_published(
+        &self,
+        event_id: &str,
+        published_at_millis: u64,
+    ) -> Result<(), StorageError> {
+        sqlx::query("UPDATE outbox SET published_at = ? WHERE event_id = ?")
+            .bind(published_at_millis as i64)
+            .bind(event_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_row)?;
+        Ok(())
+    }
+}
+
+async fn count(pool: &SqlitePool, sql: &'static str) -> Result<usize, StorageError> {
+    let value = sqlx::query_scalar::<_, i64>(sql)
+        .fetch_one(pool)
+        .await
+        .map_err(map_row)?;
+    Ok(value.max(0) as usize)
+}
+
+/// SQLite startup reconciliation (spec §12). One idempotent pass, `BEGIN IMMEDIATE`.
+#[derive(Debug, Clone)]
+pub struct SqliteStartupReconciliation {
+    pool: SqlitePool,
+}
+
+impl SqliteStartupReconciliation {
+    /// Builds the reconciler over an already-migrated pool.
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl StartupReconciliation for SqliteStartupReconciliation {
+    async fn startup_reconciliation(&self) -> Result<ReconciliationReport, StorageError> {
+        let mut tx = begin_immediate(&self.pool).await?;
+        let operations_unknown = sqlx::query(
+            "UPDATE operations SET status = 'Unknown', completed_at = NULL WHERE status = 'Executing'",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected() as usize;
+
+        let tasks = sqlx::query_as::<_, (String, String)>(
+            "SELECT id, status FROM tasks WHERE status IN ('running', 'waiting_approval') ORDER BY id",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        let mut tasks_requeued = 0;
+        let mut tasks_suspended = 0;
+        for row in tasks {
+            let task_id = TaskId::new(row.0);
+            let uncertain = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM operations WHERE task_id = ? AND status IN ('Executing', 'Unknown'))",
+            )
+            .bind(task_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_row)?;
+            let target = if uncertain == 1 || row.1 == "waiting_approval" {
+                tasks_suspended += 1;
+                "needs_human_check"
+            } else {
+                tasks_requeued += 1;
+                "queued"
+            };
+            sqlx::query("UPDATE tasks SET status = ? WHERE id = ?")
+                .bind(target)
+                .bind(task_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_row)?;
+            write_event(&mut tx, &task_id, "reconciled", "{}", 0).await?;
+        }
+
+        let orphan_locks = sqlx::query(
+            "DELETE FROM resource_locks
+             WHERE owner_task_id NOT IN (SELECT id FROM tasks)",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected() as usize;
+
+        let mut report = ReconciliationReport {
+            operations_unknown,
+            tasks_requeued,
+            tasks_suspended,
+            orphan_locks_removed: orphan_locks,
+            ..Default::default()
+        };
+        sqlx::query("DELETE FROM resource_locks WHERE expires_at <= 0")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_row)?;
+        let orphan_locks = sqlx::query(
+            "DELETE FROM resource_locks
+             WHERE owner_task_id NOT IN (SELECT id FROM tasks)",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?
+        .rows_affected() as usize;
+        report.orphan_locks_removed = orphan_locks;
+        sqlx::query(
+            "DELETE FROM sandbox_tickets
+             WHERE approval_id IN (
+                 SELECT approvals.id FROM approvals
+                 JOIN tasks ON tasks.id = approvals.task_id
+                 WHERE tasks.status != 'waiting_approval'
+             )",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        sqlx::query(
+            "DELETE FROM approvals
+             WHERE task_id IN (SELECT id FROM tasks WHERE status != 'waiting_approval')",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_row)?;
+
+        tx.commit().await.map_err(unavailable)?;
+        report.pending_outbox = count(
+            &self.pool,
+            "SELECT COUNT(*) FROM outbox WHERE published_at IS NULL",
+        )
+        .await?;
+        Ok(report)
+    }
+}

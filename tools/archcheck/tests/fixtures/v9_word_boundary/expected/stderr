@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/src/contracts/models.rs:5: contracts/ contains a driver Row type (§4.6 forbids leaking driver types)

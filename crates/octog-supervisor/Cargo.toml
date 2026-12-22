@@ -1,0 +1,67 @@
+[package]
+name = "octog-supervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "octog — the immutable process supervisor: bounded startup probe and one bounded rollback (RFC 0269)"
+publish = false
+# The integration tests are declared below instead of being auto-discovered: `tests/fake_child.rs`
+# is the scripted child *binary*, not a test, and auto-discovery would make it both.
+autotests = false
+
+# RFC 0269 §11 R1: the Supervisor's dependencies are exactly this allowlist. It must never depend
+# on octog, sqlx, rmcp, agent-client-protocol or axum; `tools/archcheck` enforces both
+# directions (R2–R4) by crate name.
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+# `net` is test-only: the fake child HTTP server listens on the loopback interface.
+tokio = { workspace = true, features = ["macros", "rt", "net"] }
+
+# The scripted child process of the D-01…D-11 tests (RFC 0269 §11): a plain executable that
+# answers `/healthz` per scenario, exits with a chosen code, or records the rebuild environment.
+# A `[[bin]]` target, not a test: cargo then hands every integration test its exact path through
+# `CARGO_BIN_EXE_fake-child`, so no test has to guess which `fake_child-<hash>` in `deps/` is
+# the current build (cargo emits several per feature resolution, and neither modification time
+# nor content tells them apart).
+[[bin]]
+name = "fake-child"
+path = "tests/fake_child.rs"
+test = false
+
+[[test]]
+name = "anchor"
+path = "tests/anchor.rs"
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+
+[[test]]
+name = "d_run"
+path = "tests/d_run.rs"
+
+[[test]]
+name = "e01_real_checkout"
+path = "tests/e01_real_checkout.rs"
+
+[[test]]
+name = "process"
+path = "tests/process.rs"
+
+[[test]]
+name = "rollback_guards"
+path = "tests/rollback_guards.rs"

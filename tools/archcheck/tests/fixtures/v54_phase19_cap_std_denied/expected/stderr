@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/Cargo.toml: dependency `cap-std` is outside the Phase 19 allowlist (§16)

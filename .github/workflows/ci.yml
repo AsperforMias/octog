@@ -1,0 +1,227 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner used for the manual CI run
+        required: true
+        type: choice
+        default: ubuntu-latest
+        options:
+          - ubuntu-latest
+          - macos-latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+
+# CI runs the acceptance commands recorded in the "acceptance commands" section of AGENTS.md.
+# Phase 0 is delivered, so a missing workspace, architecture gate, or required sqlx metadata
+# fails the job instead of silently skipping checks.
+
+jobs:
+  pr-snapshot:
+    name: PR snapshot
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 7753a42701349ec01c2ef09fa0295200495f0acd
+
+      - name: Verify GitHub CLI
+        run: gh --version
+
+      - name: Snapshot exact PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          python3 tools/pr-snapshot/scripts/pr_snapshot.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --number "$PR_NUMBER" \
+            --out-dir "$RUNNER_TEMP/pr-snapshot" \
+            | tee "$RUNNER_TEMP/pr-snapshot.json"
+
+      - name: Upload private PR snapshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pr-snapshot-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/pr-snapshot.json
+            ${{ runner.temp }}/pr-snapshot/
+          retention-days: 7
+          include-hidden-files: true
+
+  rust:
+    name: ${{ matrix.check }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - fmt
+          - clippy
+          - test
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # Fail fast and loud. The workspace and the gate are deliverables of Phase 0, so a missing
+      # one is a broken repository, never a reason to skip a check.
+      - name: Verify the workspace exists
+        run: |
+          if [ ! -f Cargo.toml ] || { ! grep -q '^\[package\]' Cargo.toml && ! ls crates/*/Cargo.toml >/dev/null 2>&1; }; then
+            echo "::error::Cargo workspace is missing; Phase 0 is delivered and CI must not skip cargo checks."
+            exit 1
+          fi
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ matrix.check }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.check }}-cargo-
+
+      # Commands match docs/PROJECT_SPEC.md §18.3 one by one; changing them means updating the
+      # spec and AGENTS.md as well.
+      - name: Check formatting
+        if: matrix.check == 'fmt'
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        if: matrix.check == 'clippy'
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        if: matrix.check == 'test'
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if cargo test --locked --workspace; then
+              exit 0
+            fi
+            rm -f "$RUNNER_TEMP"/cargo-test-*.log
+            log="$RUNNER_TEMP/cargo-test-${attempt}.log"
+            cargo test --locked --workspace >"$log" 2>&1 || true
+            if grep -Fq 'rustc-LLVM ERROR: IO failure on output stream: No space left on device' "$log" || grep -Fq 'collect2: fatal error: ld terminated with signal 7 [Bus error]' "$log"; then
+              echo "::warning::GitHub runner ran out of disk; cleaning target directory before retrying cargo test (attempt ${attempt}/5)."
+              rm -rf target
+            else
+              cat "$log"
+              exit 1
+            fi
+          done
+          exit 1
+
+      # Phase 4 introduces sqlx. Once a crate depends on it, a missing .sqlx/ directory is a
+      # hard failure: the offline build must not silently degrade to a skipped step.
+      - name: Verify sqlx offline metadata
+        if: matrix.check == 'test'
+        run: |
+          sqlx_dep_pattern='^[[:space:]]*(\[[^]]*sqlx[^]]*\]|sqlx([[:space:]]*=|\.))'
+          # Keep the detector honest: all valid Cargo.toml spellings must be found,
+          # and a commented-out dependency must not trip the gate.
+          if ! printf '%s\n' '[dependencies.sqlx]' 'version = "0.9"' | grep -q -E "$sqlx_dep_pattern"; then
+            echo "::error::sqlx detector missed a [dependencies.sqlx] table header"
+            exit 1
+          fi
+          if ! printf '%s\n' '[dependencies]' 'sqlx = "0.9"' | grep -q -E "$sqlx_dep_pattern"; then
+            echo "::error::sqlx detector missed an inline sqlx dependency"
+            exit 1
+          fi
+          if ! printf '%s\n' '[dependencies]' 'sqlx.workspace = true' | grep -q -E "$sqlx_dep_pattern"; then
+            echo "::error::sqlx detector missed an inherited sqlx dependency"
+            exit 1
+          fi
+          if printf '%s\n' '[dependencies]' '# sqlx = "0.9"' 'tokio = "1"' | grep -q -E "$sqlx_dep_pattern"; then
+            echo "::error::sqlx detector matched a commented-out dependency"
+            exit 1
+          fi
+          if grep -R -q -E --include=Cargo.toml "$sqlx_dep_pattern" Cargo.toml crates; then
+            if [ ! -d .sqlx ]; then
+              echo "::error::sqlx is used but .sqlx/ is missing; run cargo sqlx prepare and commit the metadata."
+              exit 1
+            fi
+            SQLX_OFFLINE=true cargo test --locked --workspace
+          else
+            echo "sqlx is not used yet; the offline metadata check is not applicable."
+          fi
+
+  architecture:
+    name: architecture
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # Dependency direction (spec §3.2) and Ports purity (§4.6) must be enforced by the gate,
+      # not by review alone. The gate is a Rust binary, so this job needs no other runtime.
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Check architecture boundaries
+        run: |
+          if [ ! -f tools/archcheck/Cargo.toml ]; then
+            echo "::error::tools/archcheck is missing; the architecture gate must not be skipped."
+            exit 1
+          fi
+          cargo run --locked --quiet -p octog-archcheck
+
+  test-isolation:
+    name: test isolation
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Check test isolation
+        run: |
+          if [ ! -f tools/archcheck/Cargo.toml ]; then
+            echo "::error::tools/archcheck is missing; the test isolation gate must not be skipped."
+            exit 1
+          fi
+          cargo run --locked --quiet -p octog-archcheck --bin octog-test-isolation

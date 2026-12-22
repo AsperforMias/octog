@@ -1,0 +1,24 @@
+# Copyright (c) 2026 octog Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pins the toolchain so build results do not drift with the installed Rust version. Upgrades
+# go in a dedicated change and re-run the acceptance matrix of the affected phase.
+# `rust-version` in `Cargo.toml` must match this channel.
+# Both components are hard requirements for phase acceptance: if one is missing, run
+# `rustup component add clippy rustfmt` first; never skip `cargo fmt` / `cargo clippy` just
+# because the environment lacks a component (see docs/PROJECT_SPEC.md §18.3).
+[toolchain]
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

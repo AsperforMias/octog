@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/src/adapters/engines/mod.rs:1: sqlx may only appear in adapters/storage/ (§3.2 item 5)

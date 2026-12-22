@@ -1,0 +1,16 @@
+# Text files are stored and checked out with LF so round-tripping between Windows and Linux
+# does not produce whole-file diffs. CI and local acceptance (cargo fmt --all -- --check,
+# reviewing git diff) both assume LF.
+* text=auto eol=lf
+
+# Binary files need no newline handling
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.db binary
+*.sqlite binary

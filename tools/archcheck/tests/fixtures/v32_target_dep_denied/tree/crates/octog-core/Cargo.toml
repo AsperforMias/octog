@@ -1,0 +1,10 @@
+[package]
+name = "octog-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+agent-client-protocol = "5.9"
+
+[target.'cfg(unix)'.dependencies]
+sqlx = "0.9"

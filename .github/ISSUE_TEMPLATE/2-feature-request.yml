@@ -1,0 +1,58 @@
+name: Feature Request
+description: Suggest an improvement or new capability for octog
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: "Thanks for the suggestion. Significant changes (new public APIs, integration boundaries, extension mechanisms, persistence or trust-boundary changes) may need an RFC under `docs/rfcs/` before implementation starts."
+
+  - type: textarea
+    id: feature-description
+    attributes:
+      label: Feature description
+      description: "Describe the capability you would like to have."
+      placeholder: "Describe the feature..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem-solution
+    attributes:
+      label: Problem and proposed solution
+      description: "Explain which problem it solves and how the proposed solution should work."
+      placeholder: "Which problem does it solve? What should the user experience or API look like?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope-and-mode
+    attributes:
+      label: Scope and run mode
+      description: "State the target phase, the run mode, and whether it touches the state machine, resource locks, approvals, the ledger or a trust boundary."
+      placeholder: "Which phase? Personal interactive / unattended / attended? Does it involve external side effects, credentials or a new Port?"
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: "List alternative designs, workarounds or trade-offs you considered."
+    validations:
+      required: false
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional context
+      description: "Any other context, examples or public links."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: willing-to-contribute
+    attributes:
+      label: Are you willing to contribute to this feature?
+      options:
+        - label: "Yes, I am willing to contribute code, docs, or design feedback."

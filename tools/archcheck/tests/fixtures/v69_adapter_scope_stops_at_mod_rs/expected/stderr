@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - docs/PROJECT_SPEC.md:6: actual adapter directory `src/adapters/tests` is not listed in spec §3.1 or the reverse-scope allowlist

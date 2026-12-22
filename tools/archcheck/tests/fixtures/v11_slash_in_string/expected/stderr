@@ -1,0 +1,5 @@
+architecture check failed: 3 violation(s)
+
+  - crates/octog-core/src/contracts/models.rs:4: contracts/ contains sqlx (§4.6 forbids leaking driver types)
+  - crates/octog-core/src/contracts/models.rs:4: sqlx may only appear in adapters/storage/ (§3.2 item 5)
+  - crates/octog-core/src/contracts/models.rs:4: contracts/ references unauthorized external crate `sqlx`

@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/Cargo.toml: dependency `tracing-subscriber` is outside the Phase 8 allowlist (§16)

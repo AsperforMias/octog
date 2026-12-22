@@ -1,0 +1,26 @@
+# octog code review ownership.
+# Owners must have write access. The last matching rule wins.
+
+# Default owners.
+* @AlexStocks
+
+# Spec, docs and RFCs.
+/docs/ @AlexStocks
+/README*.md @AlexStocks
+/AGENTS.md @AlexStocks
+/REVIEW.md @AlexStocks
+
+# CI, tooling and repository metadata.
+/.github/ @AlexStocks
+/rust-toolchain.toml @AlexStocks
+
+# Architecture gate: changes here change what the whole repo may import.
+/tools/archcheck/ @AlexStocks
+
+# Runtime crate. Add module-specific owners when the layers gain their own owners.
+# /src/contracts/ @owner
+# /src/adapters/ @owner
+/crates/ @AlexStocks
+
+# Read-only snapshot of an external implementation; rules in reference/README.md.
+/reference/ @AlexStocks

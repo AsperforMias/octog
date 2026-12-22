@@ -1,0 +1,5 @@
+architecture check failed: 3 violation(s)
+
+  - crates/octog-supervisor/Cargo.toml: dependency `axum` violates R4 (RFC 0269 §11): octog-supervisor must not depend on storage drivers or protocol SDKs
+  - crates/octog-supervisor/Cargo.toml: dependency `rmcp` violates R4 (RFC 0269 §11): octog-supervisor must not depend on storage drivers or protocol SDKs
+  - crates/octog-supervisor/Cargo.toml: dependency `sqlx` violates R4 (RFC 0269 §11): octog-supervisor must not depend on storage drivers or protocol SDKs

@@ -1,0 +1,3 @@
+test isolation check failed: 1 violation(s)
+
+  - tests/bad.rs:7: test isolation rule TI-1: test must not derive a path from the user's home directory (`std::env::var("HOME")`)

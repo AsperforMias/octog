@@ -1,0 +1,4 @@
+architecture check failed: 2 violation(s)
+
+  - crates/octog-core/src/domain/mod.rs:2: `domain` must not depend on `foobar` — Domain logic must stay IO-free and infrastructure-free so it can be tested exhaustively.
+  - crates/octog-core/src/foobar/mod.rs: unknown layer `foobar`; register it in LAYER_DEPS

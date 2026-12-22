@@ -1,0 +1,4 @@
+architecture check failed: 2 violation(s)
+
+  - docs/PROJECT_SPEC.md:15: spec §3.1 type mismatch: `src/adapters/sandbox` is declared as a directory but the actual path is `src/adapters/sandbox.rs` (a file)
+  - docs/PROJECT_SPEC.md:16: spec §3.1 path does not exist: `src/adapters/channels` (declared as a directory)

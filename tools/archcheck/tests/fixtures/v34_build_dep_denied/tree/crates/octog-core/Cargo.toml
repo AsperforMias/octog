@@ -1,0 +1,10 @@
+[package]
+name = "octog-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = "1"
+
+[build-dependencies]
+sha2 = "0.10"

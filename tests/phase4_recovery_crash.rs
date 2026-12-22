@@ -1,0 +1,481 @@
+// Copyright (c) 2026 octog Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase 4 ledger, outbox and crash-recovery acceptance tests (spec §11, §12, §17.4-§17.5).
+//!
+//! Crash injection is deterministic: tests seed the exact ledger state each failure point would
+//! leave behind (uncommitted states are represented by their committed predecessor) and then run
+//! the real reconciliation or fused transaction. No sleep-based races are used.
+
+use octog::adapters::storage::sqlite::ledger::{
+    SqliteOperationLedger, SqliteOutbox, SqliteStartupReconciliation, SqliteTaskLedger,
+};
+use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
+use octog::contracts::errors::StorageError;
+use octog::contracts::models::{AttemptId, OperationId, TaskId};
+use octog::contracts::ports::{
+    OperationCompletion, OperationExecutionRequest, OperationOutcome, OperationRecord,
+    OperationRepository, OutboxMessage, OutboxRepository, StartupReconciliation, TaskRepository,
+    TaskTransition,
+};
+use tempfile::TempDir;
+
+async fn pool() -> (sqlx::SqlitePool, TempDir) {
+    let temp = TempDir::new().expect("temporary directory");
+    let pool = open(&temp.path().join("octog.db"))
+        .await
+        .expect("open database");
+    migration_delta_after_second_run(&pool)
+        .await
+        .expect("run migrations twice");
+    (pool, temp)
+}
+
+async fn seed_task(pool: &sqlx::SqlitePool, id: &str, status: &str) {
+    sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
+        .execute(pool)
+        .await
+        .expect("seed session");
+    sqlx::query("INSERT INTO tasks (id, status, updated_at) VALUES (?, ?, 1)")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("seed task");
+}
+
+/// Seeds the granted approval a fused transaction validates; it issues no ticket row.
+async fn seed_granted_approval(pool: &sqlx::SqlitePool, task: &str) {
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES ('attempt', ?, 'session', 'initial', 1)",
+    )
+    .bind(task)
+    .execute(pool)
+    .await
+    .expect("seed attempt");
+    sqlx::query("INSERT INTO approvals (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at) VALUES ('approval', ?, 'attempt', 'approved', 'head', 'snapshot', 1)")
+        .bind(task)
+        .execute(pool)
+        .await
+        .expect("seed approval");
+}
+
+fn operation(task: &str) -> OperationRecord {
+    OperationRecord {
+        operation_id: OperationId::new("operation"),
+        task_id: TaskId::new(task),
+        attempt_id: AttemptId::new("attempt"),
+        tool_name: "tool".to_string(),
+        args_hash: "args".to_string(),
+        status: "Pending".to_string(),
+        result_json: None,
+        created_at_millis: 2,
+        claimed_at_millis: None,
+        completed_at_millis: None,
+    }
+}
+
+#[tokio::test]
+async fn attempt_bindings_are_persisted_and_enforced_for_operations() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    seed_granted_approval(&pool, "task").await;
+    let operations = SqliteOperationLedger::new(pool.clone());
+    operations
+        .begin_execution(execution_request("task", "ticket"))
+        .await
+        .expect("commit with the bound attempt");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT a.id FROM operations o JOIN attempts a ON a.id = o.attempt_id WHERE o.id = 'operation'"
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("operation attempt"),
+        "attempt"
+    );
+
+    let mut mismatched = execution_request("task", "ticket");
+    mismatched.operation.operation_id = OperationId::new("other");
+    mismatched.operation.attempt_id = AttemptId::new("other");
+    let rejected = operations
+        .begin_execution(mismatched)
+        .await
+        .expect_err("the approval was already consumed by the first execution");
+    assert!(matches!(
+        rejected,
+        StorageError::Conflict { ref resource } if resource.contains("already consumed")
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM operations WHERE id = 'other'")
+            .fetch_one(&pool)
+            .await
+            .expect("operation count"),
+        0
+    );
+}
+
+fn execution_request(task: &str, ticket_id: &str) -> OperationExecutionRequest {
+    OperationExecutionRequest {
+        operation: operation(task),
+        idempotency_key: Some("idem".to_string()),
+        ticket_id: ticket_id.to_string(),
+        approval_id: octog::contracts::models::ApprovalId::new("approval"),
+        session_id: "session".to_string(),
+        workdir: "workdir".to_string(),
+        snapshot_hash: "snapshot".to_string(),
+        allow_network: false,
+        event_kind: "OperationExecuting".to_string(),
+        event_payload: "{}".to_string(),
+        outbox_event_id: Some("operation-outbox".to_string()),
+        outbox_topic: Some("operations".to_string()),
+        timestamp_millis: 2,
+    }
+}
+
+async fn task_status(pool: &sqlx::SqlitePool, task: &str) -> String {
+    sqlx::query_scalar::<_, String>("SELECT status FROM tasks WHERE id = ?")
+        .bind(task)
+        .fetch_one(pool)
+        .await
+        .expect("task status")
+}
+
+async fn operation_status(pool: &sqlx::SqlitePool, operation: &str) -> String {
+    sqlx::query_scalar::<_, String>("SELECT status FROM operations WHERE id = ?")
+        .bind(operation)
+        .fetch_one(pool)
+        .await
+        .expect("operation status")
+}
+
+#[tokio::test]
+async fn a01_task_state_event_and_outbox_commit_or_rollback_together() {
+    let (pool, _temp) = pool().await;
+    let ledger = SqliteTaskLedger::new(pool.clone());
+    let task = TaskId::new("task");
+    seed_task(&pool, task.as_str(), "queued").await;
+    ledger
+        .commit_transition(TaskTransition {
+            task_id: task.clone(),
+            from: octog::contracts::models::TaskStatus::Queued,
+            to: octog::contracts::models::TaskStatus::Running,
+            event_kind: "TaskRunning".to_string(),
+            event_payload: "{}".to_string(),
+            outbox_event_id: "event".to_string(),
+            outbox_topic: "tasks".to_string(),
+            timestamp_millis: 2,
+        })
+        .await
+        .expect("commit");
+    assert_eq!(task_status(&pool, task.as_str()).await, "running");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM task_events")
+            .fetch_one(&pool)
+            .await
+            .expect("events"),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox")
+            .fetch_one(&pool)
+            .await
+            .expect("outbox"),
+        1
+    );
+    let conflict = ledger
+        .commit_transition(TaskTransition {
+            task_id: task.clone(),
+            from: octog::contracts::models::TaskStatus::Queued,
+            to: octog::contracts::models::TaskStatus::Running,
+            event_kind: "TaskRunning".to_string(),
+            event_payload: "{}".to_string(),
+            outbox_event_id: "event-2".to_string(),
+            outbox_topic: "tasks".to_string(),
+            timestamp_millis: 3,
+        })
+        .await
+        .expect_err("illegal transition");
+    assert!(
+        matches!(
+            conflict,
+            StorageError::Conflict { .. } | StorageError::PreconditionFailed { .. }
+        ),
+        "unexpected error: {conflict:?}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox")
+            .fetch_one(&pool)
+            .await
+            .expect("outbox after rollback"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a02_splitting_the_transition_exposes_a_bad_intermediate_state() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "queued").await;
+    sqlx::query("UPDATE tasks SET status = 'running'")
+        .execute(&pool)
+        .await
+        .expect("simulate a status-only intermediate write");
+    let events = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM task_events")
+        .fetch_one(&pool)
+        .await
+        .expect("events");
+    let outbox = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox")
+        .fetch_one(&pool)
+        .await
+        .expect("outbox");
+    assert_eq!(
+        (events, outbox),
+        (0, 0),
+        "a split implementation would leave status without its ledger records"
+    );
+    assert_eq!(task_status(&pool, "task").await, "running");
+}
+
+#[tokio::test]
+async fn a05_duplicate_idempotency_and_outbox_delivery_are_safe() {
+    let (pool, _temp) = pool().await;
+    let operations = SqliteOperationLedger::new(pool.clone());
+    let outbox = SqliteOutbox::new(pool.clone());
+    seed_task(&pool, "task", "running").await;
+    sqlx::query(
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at) \
+         VALUES ('attempt', 'task', 'session', 'initial', 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed attempt");
+    operations
+        .create(operation("task"), "idem".to_string())
+        .await
+        .expect("create");
+    let duplicate = operations
+        .create(operation("task"), "idem".to_string())
+        .await
+        .expect_err("duplicate idempotency key");
+    assert!(matches!(duplicate, StorageError::Conflict { .. }));
+    outbox
+        .append(OutboxMessage {
+            event_id: "event".to_string(),
+            topic: "tasks".to_string(),
+            payload: "{}".to_string(),
+            created_at_millis: 1,
+        })
+        .await
+        .expect("append");
+    assert_eq!(outbox.pending().await.expect("pending").len(), 1);
+    outbox
+        .mark_published("event", 2)
+        .await
+        .expect("mark published");
+    assert!(outbox.pending().await.expect("pending").is_empty());
+}
+
+#[tokio::test]
+async fn a07_executing_operations_reconcile_to_unknown_and_suspend_the_task() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    seed_granted_approval(&pool, "task").await;
+    let operations = SqliteOperationLedger::new(pool.clone());
+    operations
+        .begin_execution(execution_request("task", "ticket"))
+        .await
+        .expect("commit fused pre-call transaction");
+    let reconciliation = SqliteStartupReconciliation::new(pool.clone());
+    let report = reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("reconcile");
+    assert_eq!(report.operations_unknown, 1);
+    assert_eq!(report.tasks_suspended, 1);
+    assert_eq!(operation_status(&pool, "operation").await, "Unknown");
+    assert_eq!(task_status(&pool, "task").await, "needs_human_check");
+    let ticket_rows =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sandbox_tickets WHERE id = 'ticket'")
+            .fetch_one(&pool)
+            .await
+            .expect("ticket count");
+    assert!(
+        ticket_rows == 0,
+        "cleanup removes the approval-bound ticket; it cannot be replayed"
+    );
+    let second = reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("second run");
+    assert_eq!(second.operations_unknown, 0);
+    assert_eq!(second.tasks_suspended, 0);
+}
+
+#[tokio::test]
+async fn a08_running_without_uncertain_effects_requeues_the_task() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    let reconciliation = SqliteStartupReconciliation::new(pool.clone());
+    reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("reconcile");
+    assert_eq!(task_status(&pool, "task").await, "queued");
+}
+
+#[tokio::test]
+async fn a09_waiting_approval_suspends_instead_of_replaying() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "waiting_approval").await;
+    let reconciliation = SqliteStartupReconciliation::new(pool.clone());
+    reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("reconcile");
+    assert_eq!(task_status(&pool, "task").await, "needs_human_check");
+}
+
+#[tokio::test]
+async fn a10_reconciliation_cleans_orphans_and_stays_idempotent() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "task", "running").await;
+    sqlx::query(
+        "INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('lock', 'task', 0)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed expired lock");
+    sqlx::query("INSERT INTO resource_locks (key, owner_task_id, expires_at) VALUES ('orphan', 'gone', 100)")
+        .execute(&pool)
+        .await
+        .expect("seed orphan lock");
+    let outbox = SqliteOutbox::new(pool.clone());
+    outbox
+        .append(OutboxMessage {
+            event_id: "pending".to_string(),
+            topic: "tasks".to_string(),
+            payload: "{}".to_string(),
+            created_at_millis: 1,
+        })
+        .await
+        .expect("append");
+    let reconciliation = SqliteStartupReconciliation::new(pool.clone());
+    let first = reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("first run");
+    assert_eq!(first.pending_outbox, 1);
+    let locks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM resource_locks")
+        .fetch_one(&pool)
+        .await
+        .expect("locks");
+    assert_eq!(locks, 0);
+    let second = reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("second run");
+    assert_eq!(second.pending_outbox, first.pending_outbox);
+}
+
+#[tokio::test]
+async fn a11_crash_points_one_two_three_four_and_nine_recover_deterministically() {
+    let (pool, _temp) = pool().await;
+    let reconciliation = SqliteStartupReconciliation::new(pool.clone());
+
+    seed_task(&pool, "crash-before", "queued").await;
+    reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("point 1 leaves the previous committed state");
+    assert_eq!(task_status(&pool, "crash-before").await, "queued");
+
+    seed_task(&pool, "crash-after-commit", "running").await;
+    let outbox = SqliteOutbox::new(pool.clone());
+    outbox
+        .append(OutboxMessage {
+            event_id: "committed".to_string(),
+            topic: "tasks".to_string(),
+            payload: "{}".to_string(),
+            created_at_millis: 1,
+        })
+        .await
+        .expect("committed outbox record");
+    reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("point 2");
+    assert_eq!(task_status(&pool, "crash-after-commit").await, "queued");
+    assert_eq!(outbox.pending().await.expect("pending").len(), 1);
+
+    seed_task(&pool, "crash-executing", "running").await;
+    sqlx::query("INSERT INTO attempts (id, task_id, session_id, reason, started_at) VALUES ('attempt-executing', 'crash-executing', 'session', 'initial', 1)").execute(&pool).await.expect("seed attempt");
+    sqlx::query("INSERT INTO operations (id, task_id, attempt_id, status, args_hash, tool_name, created_at) VALUES ('executing', 'crash-executing', 'attempt-executing', 'Executing', 'args', 'tool', 1)")
+        .execute(&pool)
+        .await
+        .expect("seed point 3");
+    reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("point 3");
+    assert_eq!(operation_status(&pool, "executing").await, "Unknown");
+
+    seed_task(&pool, "crash-result", "running").await;
+    sqlx::query("INSERT INTO attempts (id, task_id, session_id, reason, started_at) VALUES ('attempt-result', 'crash-result', 'session', 'initial', 1)").execute(&pool).await.expect("seed attempt");
+    sqlx::query("INSERT INTO operations (id, task_id, attempt_id, status, args_hash, tool_name, created_at) VALUES ('result', 'crash-result', 'attempt-result', 'Executing', 'args', 'tool', 1)")
+        .execute(&pool)
+        .await
+        .expect("seed point 4/9");
+    reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("point 9");
+    assert_eq!(operation_status(&pool, "result").await, "Unknown");
+    assert_eq!(
+        task_status(&pool, "crash-result").await,
+        "needs_human_check"
+    );
+}
+
+#[tokio::test]
+async fn a13_migrations_are_idempotent_with_existing_data() {
+    let (pool, _temp) = pool().await;
+    seed_task(&pool, "existing", "running").await;
+    let delta = migration_delta_after_second_run(&pool)
+        .await
+        .expect("run migrations twice");
+    assert_eq!(delta, 0);
+    assert_eq!(task_status(&pool, "existing").await, "running");
+}
+
+#[tokio::test]
+async fn complete_execution_records_unknown_without_replaying() {
+    let (pool, _temp) = pool().await;
+    let operations = SqliteOperationLedger::new(pool.clone());
+    seed_task(&pool, "task", "running").await;
+    seed_granted_approval(&pool, "task").await;
+    operations
+        .begin_execution(execution_request("task", "ticket"))
+        .await
+        .expect("start");
+    operations
+        .complete_execution(OperationCompletion {
+            operation_id: OperationId::new("operation"),
+            outcome: OperationOutcome::Unknown,
+            result_json: None,
+            event_kind: "OperationUnknown".to_string(),
+            event_payload: "{}".to_string(),
+            outbox_event_id: None,
+            outbox_topic: None,
+            timestamp_millis: 3,
+        })
+        .await
+        .expect("complete");
+    assert_eq!(operation_status(&pool, "operation").await, "Unknown");
+    let reconciliation = SqliteStartupReconciliation::new(pool.clone());
+    reconciliation
+        .startup_reconciliation()
+        .await
+        .expect("reconcile");
+    assert_eq!(task_status(&pool, "task").await, "needs_human_check");
+}

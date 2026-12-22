@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["crates/octog-core", "crates/future-crate"]

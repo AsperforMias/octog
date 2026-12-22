@@ -1,0 +1,130 @@
+# octog is an application-style workspace: the product package sits at the repository root and
+# the isolated supervisor (`crates/octog-supervisor`) and the architecture gate
+# (`tools/archcheck`, a dev-only tool) are workspace members. It grows by phase. Tooling crates
+# stay outside the product dependency allowlist.
+[package]
+name = "octog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "octog — a native Rust Personal Agent Runtime"
+publish = false
+
+[lib]
+name = "octog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "octog"
+path = "src/main.rs"
+
+[workspace]
+resolver = "3"
+members = ["crates/octog-supervisor", "tools/archcheck"]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/octog/octog"
+
+# Declaration of the current phase (spec §15.2, §16). `octog-archcheck` reads this key to pick
+# the dependency allowlist; when the key is missing the gate assumes Phase 0, which is the
+# strictest row, so an unfinished manifest can only fail closed. Bump it in the same PR that
+# introduces the new phase's dependencies, together with the allowlist table in
+# tools/archcheck/src/lib.rs.
+[workspace.metadata.octog]
+phase = 22
+
+# Phase 2 dependency scope (spec §16): the Phase 1 set plus MCP and the Scoped Token CSPRNG.
+# sqlx / axum / sha2 are introduced with their own phases. `reqwest` belongs to the model-provider
+# engine and is not pulled in by the ACP engine.
+[workspace.dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", default-features = false, features = ["sync", "process", "io-util", "time", "rt", "macros", "signal"] }
+tracing = "0.1"
+tokio-util = { version = "0.7", features = ["compat"] }
+
+# Phase 1 engine SDKs (spec §15.2). `agent-client-protocol` enables no feature: this project owns
+# the child process (env_clear + allowlist + process group) and feeds the SDK's `ByteStreams`
+# transport instead of using its `process` feature, which cannot clear the environment.
+agent-client-protocol = { version = "5.9", default-features = false }
+
+# Safe wrappers for process-group signalling (spec §5 item 9). `libc` would need `unsafe`, which
+# the crate forbids; `rustix` exposes the same calls safely. Unix only: Windows has no groups.
+rustix = { version = "1", default-features = false, features = ["process"] }
+
+# Phase 19 Windows directory source (RFC 0229 A3): audited handle-relative opens,
+# no-follow reparse handling and volume/file identity without caller-side unsafe.
+cap-primitives = "=4.0.3"
+
+# Model-provider HTTP client (RFC 0012 §5.1). `rustls-tls` keeps the build free of OpenSSL system
+# dependencies; `json` and `stream` are what the SSE turn loop needs.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+
+# Phase 4 persistence (spec §11.1 and §15.2). Bundled SQLite avoids host-version drift, and
+# `sqlite` must stay off because it enables the unsafe extension-loading API in sqlx 0.9.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "macros", "migrate"] }
+
+# Phase 4 Canonical JSON digests (spec §10 and §15.2).
+sha2 = "0.11"
+
+# JSON is a first-class dependency now: the provider adapter serializes requests and parses stream
+# chunks, so it is no longer test-only (RFC 0012 §7).
+serde_json = "1"
+getrandom = "0.4"
+rmcp = { version = "3.14", default-features = false, features = ["client", "server"] }
+axum = "0.8"
+tower = "0.5"
+http-body-util = "0.1"
+futures-util = "0.3"
+tokio-stream = "0.1"
+
+# Test dependencies
+tempfile = "3"
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+getrandom.workspace = true
+rmcp.workspace = true
+# `net` (RFC 0229 §6): the feed signal source resolves host names through
+# `tokio::net::lookup_host`; the feature was already active transitively.
+tokio = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
+tracing.workspace = true
+agent-client-protocol.workspace = true
+reqwest.workspace = true
+sqlx.workspace = true
+sha2.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+tokio-stream.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# `fs` (RFC 0229 §6, Unix only): handle-relative `openat` + `O_NOFOLLOW` for directory sources.
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# RFC 0229 A3: safe handle-relative opens, reparse-point rejection and file identity.
+cap-primitives.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+# `net` is a test-only feature: the LLM tests stand up a local endpoint on the loopback interface
+# instead of calling a real provider, and the production build does not need raw sockets.
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "test-util"] }
+http-body-util.workspace = true
+tower.workspace = true
+futures-util.workspace = true
+tokio-stream.workspace = true

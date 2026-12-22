@@ -1,0 +1,3 @@
+test isolation check failed: 1 violation(s)
+
+  - tests/bad.rs:4: test isolation rule TI-2: test touches SQLite/Worktree/Artifacts (`sqlx::`) without `tempfile::TempDir`

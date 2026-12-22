@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/src/bootstrap/config.rs:1: `bootstrap` must not depend on `adapters` — only bootstrap/composition_root.rs may wire concrete adapters (§3.2 item 6)

@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-supervisor/Cargo.toml: dependency `octog` violates R2 (RFC 0269 §11): octog-supervisor must not depend on the business Runtime

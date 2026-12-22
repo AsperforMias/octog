@@ -1,0 +1,4 @@
+architecture check failed: 2 violation(s)
+
+  - crates/future-crate/Cargo.toml: dependency `sha2` is outside the Phase 0 allowlist (§16)
+  - crates/future-crate/src/domain/mod.rs:1: sqlx may only appear in adapters/storage/ (§3.2 item 5)

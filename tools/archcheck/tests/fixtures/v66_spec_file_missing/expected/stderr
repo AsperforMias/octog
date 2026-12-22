@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - docs/PROJECT_SPEC.md: spec file not found

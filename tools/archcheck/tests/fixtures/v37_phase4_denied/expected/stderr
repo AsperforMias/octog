@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/Cargo.toml: dependency `axum` is outside the Phase 4 allowlist (§16)

@@ -1,0 +1,5 @@
+architecture check failed: 3 violation(s)
+
+  - crates/octog-core/Cargo.toml: dependency `cap-primitives` must be declared only in [target.'cfg(windows)'.dependencies] for Phase 19 (§16)
+  - crates/octog-core/Cargo.toml: dependency `cap-primitives` (target `cfg(unix)`) must be declared only in [target.'cfg(windows)'.dependencies] for Phase 19 (§16)
+  - crates/octog-core/Cargo.toml: build-dependency `cap-primitives` must be declared only in [target.'cfg(windows)'.dependencies] for Phase 19 (§16)

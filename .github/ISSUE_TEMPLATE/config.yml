@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Project specification
+    url: https://github.com/octog/octog/blob/main/docs/PROJECT_SPEC.md
+    about: Read the specification before proposing changes to state, locking, approval or persistence.
+  - name: RFC process
+    url: https://github.com/octog/octog/blob/main/docs/rfcs/README.md
+    about: Learn when and how to submit an RFC for substantial design changes.

@@ -1,0 +1,66 @@
+name: Bug Report
+description: Report a reproducible problem in octog
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "Thanks for the report. Please include enough detail for maintainers to reproduce and locate the problem. Do not file security vulnerabilities publicly; report them privately as described in SECURITY.md."
+
+  - type: textarea
+    id: describe-bug
+    attributes:
+      label: Describe the bug
+      description: "A clear and concise description of the problem."
+      placeholder: "What happened..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      description: "List the exact steps, commands, inputs or environment state needed to reproduce."
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+      description: "Describe what you expected to happen."
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: Actual behavior
+      description: "Describe what actually happened, with relevant logs, stack traces or screenshots. Redact secrets: never paste credentials or prompt content."
+    validations:
+      required: false
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: "Provide the version, run mode, operating system and relevant dependency versions."
+      placeholder: |
+        - octog commit:
+        - Phase: (Phase 0 / 1 / 2 / 3 / 4 / 5 / 6)
+        - Engine: (ACP / ModelProvider / MCP tool)
+        - Run mode: (personal interactive / unattended / attended)
+        - OS / arch:
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: willing-to-submit-pr
+    attributes:
+      label: Are you willing to submit a PR to fix this bug?
+      options:
+        - label: "Yes, I would like to submit a PR."

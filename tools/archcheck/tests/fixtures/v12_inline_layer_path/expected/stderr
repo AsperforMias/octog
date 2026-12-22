@@ -1,0 +1,3 @@
+architecture check failed: 1 violation(s)
+
+  - crates/octog-core/src/domain/mod.rs:4: `domain` must not depend on `adapters` — Domain logic must stay IO-free and infrastructure-free so it can be tested exhaustively.

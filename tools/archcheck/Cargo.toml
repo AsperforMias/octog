@@ -1,0 +1,30 @@
+[package]
+name = "octog-archcheck"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Architecture boundary checker for the octog workspace (Phase 0 gate)"
+default-run = "octog-archcheck"
+publish = false
+
+[lib]
+name = "octog_archcheck"
+path = "src/lib.rs"
+
+[[bin]]
+name = "octog-archcheck"
+path = "src/main.rs"
+
+# Tooling-only dependencies: they never enter the product crates, so the Phase 0
+# dependency allowlist in spec §16 (which governs the root `octog` package and every crate under `crates/`) stays intact.
+# Versions verified against crates.io on 2026-12-13 via `cargo info`:
+#   regex 1.13.2  (MIT OR Apache-2.0, MSRV 1.65)
+#   toml  1.2.3   (MIT OR Apache-2.0, MSRV 1.85)
+[dependencies]
+regex = "1.13.2"
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3"
