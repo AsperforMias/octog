@@ -391,7 +391,7 @@ octog/
 产品包位于仓库根目录（包名与二进制名均为 `octog`，库同名），`crates/` 只放需要与业务
 Runtime 隔离的产品 crate；`tools/archcheck` 同时发现根包（根 `Cargo.toml` 声明了 `[package]`）
 与 `crates/` 下的每个产品 crate（RFC 0291）。
-根目录另有一批项目级元数据文件（`README.md` / `README.en.md`、`LICENSE`、
+根目录另有一批项目级元数据文件（`README.md` / `README.zh-CN.md`、`LICENSE`、
 `CONTRIBUTING.md`、`CODE_OF_CONDUCT.md`、`REVIEW.md`、`SECURITY.md`、`CHANGELOG.md`、
 `CLAUDE.md`），树中不逐一列出；`AGENTS.md` 与本文件构成「改代码前必读」的一层，
 不另设独立的架构与实施计划文档。

@@ -186,7 +186,7 @@
 - 引入 [docs/rfcs/](docs/rfcs/README.md)：重大设计提案的流程与模板。
 - 新增 `docs/PHASE0_REPORT.md`（后已移除）：按规格 §18.4 的 Phase 0 交付报告（交付物、落位、
   工具链、核心接口、状态机表、EffortRouter 规则、`set_effort` 降级、依赖与边界、验收结果、未实现项）。
-- 新增 [README.en.md](README.en.md)：英文版 README，与 `README.md` 同步维护，两版顶部带语言切换链接。
+- 新增英文版 README（现 [README.md](README.md)，中文版见 [README.zh-CN.md](README.zh-CN.md)），两版顶部带语言切换链接。
 - RFC 改为中英双语：[docs/rfcs/README.en.md](docs/rfcs/README.en.md) 与 [docs/rfcs/0000_example.en.md](docs/rfcs/0000_example.en.md)，流程文档新增「语言要求」一节。
 
 ### Changed

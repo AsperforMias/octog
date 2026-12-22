@@ -2,56 +2,60 @@
 
 # octog
 
-### Rust 原生的 Personal Agent Runtime
+### A native Rust Personal Agent Runtime
 
-octog 是一个用 Rust 写的 **Agent Runtime**：它接管 Agent 执行过程中的生命周期、权限、资源锁、人工审批、状态持久化与崩溃恢复，Agent 能力由可插拔的 Engine 提供——ACP Engine（Claude Code、Codex CLI 这类外部 Agent 进程）或直接调用模型的 ModelProviderEngine。它不是模型 SDK，也不是某个 Coding Agent 的包装器。
+octog is an **Agent Runtime** written in Rust: it owns the execution lifecycle, permissions, resource locks, human approval, state persistence and crash recovery of agent runs, while agent capabilities come from pluggable Engines — an ACP Engine (external agent processes such as Claude Code and Codex CLI) or a ModelProviderEngine that calls a model directly. It is not a model SDK, and not a wrapper around a coding agent.
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.95.0-CE422B.svg?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![CI](https://github.com/octog/octog/actions/workflows/ci.yml/badge.svg)](https://github.com/octog/octog/actions/workflows/ci.yml)
 ![Status: unreleased](https://img.shields.io/badge/status-unreleased-orange.svg)
 
-[规格](docs/PROJECT_SPEC.md) · [HTTP API](docs/API.md) · [配置](docs/CONFIGURATION.md) · [部署](docs/DEPLOYMENT.md) · [English](README.en.md)
+[Spec](docs/PROJECT_SPEC.md) · [HTTP API](docs/API.md) · [Configuration](docs/CONFIGURATION.md) · [Deployment](docs/DEPLOYMENT.md) · [简体中文](README.zh-CN.md)
 
 </div>
 
 ---
 
-## 为什么选 octog？
+## Why octog?
 
-octog 让你：
+octog lets you:
 
-- **🔁 换 Engine，不改上层。** ACP Engine 与 ModelProviderEngine 对上层暴露同一组 Ports。
-  Interactive Track 与 Background Track 各有首选与 fallback Engine，全部由环境变量选择。
+- **🔁 Swap Engines without touching the layers above.** The ACP Engine and the
+  ModelProviderEngine expose the same set of Ports. The Interactive Track and the Background Track each have a
+  preferred and a fallback Engine, all selected through environment variables.
 
-- **🔒 把「安全与恢复」做成可检查的事实，而不是文档里的承诺。** 资源键排序后在一个
-  `BEGIN IMMEDIATE` 事务里批量获取，冲突整体回滚；进入 `WaitingApproval` 释放锁，批准后
-  重新抢锁、校验 Worktree `HEAD`、原子消费 45 秒一次性票据，`HEAD` 漂移转 `NeedsHumanCheck`。
+- **🔒 Keep "safety and recovery" as inspectable facts, not promises in prose.** Resource keys are
+  sorted and acquired as a batch in one `BEGIN IMMEDIATE` transaction; a conflict rolls the whole
+  batch back. Entering `WaitingApproval` releases the locks; on grant the Task re-acquires them,
+  verifies the Worktree `HEAD` and atomically consumes a 45-second one-shot ticket. `HEAD` drift
+  moves the Task to `NeedsHumanCheck`.
 
-- **📒 副作用不重放。** 外部调用前先提交 `Executing` 记录；崩溃重启后一律转 `Unknown`
-  并交给人，禁止自动重试。
+- **📒 Never replay a side effect.** `Executing` is committed before the external call; after a
+  crash every `Executing` record becomes `Unknown` and is handed to a human. No automatic retry.
 
-- **🗄️ 状态在 SQLite 里，不在内存里。** Task 状态、`task_events` 与 `outbox` 同事务提交，
-  至少一次投递，消费侧按 `event_id` 幂等。
+- **🗄️ Keep state in SQLite, not in memory.** Task status, `task_events` and `outbox` commit in
+  one transaction, with at-least-once delivery and consumer-side idempotency by `event_id`.
 
-- **🌐 HTTP API 可以直接调用。** Task 生命周期 API、版本化 JSON Schema、脱敏状态快照、
-  Watchdog SSE 与 Inbox。
+- **🌐 Call it over HTTP.** The Task lifecycle API, a versioned JSON Schema, a sanitized status
+  snapshot, the Watchdog SSE stream and the Inbox.
 
-- **🛡️ 升级失败能回退。** 独立的 `octog-supervisor` 做一次有界运行：证明端口后面是本次
-  启动、预期提交的进程，不匹配时至多执行一次受控回退。
+- **🛡️ Roll back a failed upgrade.** The standalone `octog-supervisor` performs one bounded run:
+  it proves that the process behind the port is the one it started at the expected commit, and
+  rolls back at most once when the identity does not match.
 
-- **🔌 可选的外部信号与进化能力。** 目录 / Feed 信号源、Notification Policy、Notice 账本，以及
-  Skill/Tool/Core 受控能力进化——都只在显式配置后装配。
+- **🔌 Opt into external signals and evolution.** Directory / feed signal sources, the Quiet
+  Gate, the notice ledger, and the Skill/Tool/Core controlled evolution — assembled only when configured.
 
 ---
 
-## 快速开始
+## Quick start
 
-### 1. 安装
+### 1. Install
 
-octog 尚未发布预编译二进制，从源码构建。需要 `git`、Rust 工具链和 C 编译器
-（`sqlite-bundled`）。`rust-toolchain.toml` 固定 **Rust 1.95.0** 并带 `rustfmt` / `clippy`，
-`rustup` 会在首次构建时自动安装。
+octog ships no prebuilt binaries yet; build it from source. You need `git`, a Rust toolchain and a
+C compiler (`sqlite-bundled`). `rust-toolchain.toml` pins **Rust 1.95.0** with `rustfmt` and
+`clippy`; `rustup` installs it on the first build.
 
 ```sh
 git clone https://github.com/octog/octog.git
@@ -59,38 +63,40 @@ cd octog
 cargo build --locked --release
 ```
 
-产物是 `target/release/octog`。Supervisor 是 workspace 里的独立 crate，需要单独构建：
+The binary is `target/release/octog`. The supervisor is a separate crate in the workspace and is
+built on its own:
 
 ```sh
 cargo build --locked --release -p octog-supervisor
 ```
 
 > [!NOTE]
-> `/healthz` 报告的 `commit` 来自**编译期**的 `OCTOG_COMMIT`，不是运行期环境变量。
-> 日常本地运行不用设置；要让 Supervisor 的「预期提交」检查通过，构建时必须带上完整的
-> 40 位提交哈希。
+> The `commit` reported by `/healthz` comes from `OCTOG_COMMIT` at **build time**, not from the
+> process environment at runtime. You do not need it for local runs; to pass the supervisor's
+> expected-commit check, build with the full 40-character commit hash.
 
 <details>
 <summary>Windows</summary>
 
-在 PowerShell 里构建与启动，产物路径不同：
+Build and start from PowerShell; the artifact path differs:
 
 ```powershell
 cargo build --locked --release
 .\target\release\octog.exe
 ```
 
-- 关闭 Session 时用 `taskkill /T /F` 回收整棵进程树，不使用 `unsafe` 的 Job Object。
-- Supervisor 的 `child_env` 在 Windows 上默认额外注入 `SystemRoot`。
-- Supervisor 配置里的可执行文件路径不能含空格，`.cmd` / `.bat` 不会被解析，要写完整的
-  `.exe` 路径。
+- Closing a session reclaims the whole process tree with `taskkill /T /F`; the repo forbids
+  `unsafe`, so no Job Object.
+- The supervisor's `child_env` injects `SystemRoot` by default on Windows.
+- Executable paths in the supervisor config must not contain spaces, and `.cmd` / `.bat` are not
+  resolved; give the full `.exe` path.
 
 </details>
 
-### 2. 启动服务并创建第一个 Task
+### 2. Start the service and create your first Task
 
-配置只走 `OCTOG_*` 环境变量；模板见
-[config/octog.example.env](config/octog.example.env)。
+Configuration is environment-only, through `OCTOG_*`; see
+[config/octog.example.env](config/octog.example.env) for a template.
 
 ```sh
 export OCTOG_DATA_DIR=/var/lib/octog
@@ -98,13 +104,13 @@ export OCTOG_SERVICE_BIND=127.0.0.1:8080
 ./target/release/octog
 ```
 
-另开一个终端：
+In another terminal:
 
 ```sh
 curl -s http://127.0.0.1:8080/healthz
 # {"status":"ok","version":"0.1.0","commit":"unknown","boot_id":"..."}
 curl -s http://127.0.0.1:8080/readyz
-# {"ready":true}；存储不可用时返回 503
+# {"ready":true}; 503 when storage is unavailable
 
 curl -s -X POST http://127.0.0.1:8080/api/tasks \
   -H 'Content-Type: application/json' \
@@ -116,7 +122,7 @@ curl -s http://127.0.0.1:8080/api/status
 curl -s http://127.0.0.1:8080/api/schema/tasks
 ```
 
-取消走 Task 状态机，非法迁移会被拒绝：
+Cancellation goes through the Task state machine; an illegal transition is rejected:
 
 ```sh
 curl -s -X POST http://127.0.0.1:8080/api/tasks/task-1/cancel \
@@ -125,26 +131,27 @@ curl -s -X POST http://127.0.0.1:8080/api/tasks/task-1/cancel \
 ```
 
 > [!NOTE]
-> Task API 是**持久生命周期 API**，不是对话入口。`POST /api/tasks` 只写入一条 `created`
-> 记录：它不接收 Prompt，不注册工作，也不启动任何 Engine。
+> The Task API is a **persistent lifecycle API**, not a chat entry point. `POST /api/tasks`
+> writes one `created` record: it takes no prompt, registers no work and starts no Engine.
 
 > [!IMPORTANT]
-> 默认只绑定 loopback。当前代码不拒绝非 loopback 地址，也没有认证、TLS 或反向代理约定，
-> 不要把服务暴露到公网。
+> The service binds to loopback by default. The current code does not reject non-loopback
+> addresses and has no authentication, TLS or reverse-proxy contract. Do not expose it to the
+> public internet.
 
 <details>
-<summary>配置 Engine 与模型提供方</summary>
+<summary>Configure Engines and model providers</summary>
 
-Engine ID 的格式是 `<acp|llm>:<name>`。未设置时使用内置默认值。
+Engine IDs have the form `<acp|llm>:<name>`. Built-in defaults apply when unset.
 
-| 变量 | 作用 |
+| Variable | Purpose |
 | --- | --- |
-| `OCTOG_ENGINE_CHAT` / `OCTOG_ENGINE_TASK` | Interactive Track / Background Track 的首选 Engine |
-| `OCTOG_ENGINE_FALLBACK_CHAT` / `OCTOG_ENGINE_FALLBACK_TASK` | 对应的 fallback |
-| `OCTOG_LLM_BASE_URL` / `OCTOG_LLM_MODEL` | Interactive Track 的模型提供方，两者必须一起设置 |
-| `OCTOG_LLM_TASK_BASE_URL` / `OCTOG_LLM_TASK_MODEL` | Background Track 的模型提供方，两者必须一起设置 |
-| `OCTOG_LLM_PROVIDER` / `OCTOG_LLM_TASK_PROVIDER` | 只允许 `openai` 或 `openai-compatible` |
-| `OCTOG_LLM_API_KEY_ENV` / `OCTOG_LLM_TASK_API_KEY_ENV` | **存放 key 的变量名**；配置里永远不出现 key 本身 |
+| `OCTOG_ENGINE_CHAT` / `OCTOG_ENGINE_TASK` | Preferred Engine for the Interactive Track / Background Track |
+| `OCTOG_ENGINE_FALLBACK_CHAT` / `OCTOG_ENGINE_FALLBACK_TASK` | The matching fallback |
+| `OCTOG_LLM_BASE_URL` / `OCTOG_LLM_MODEL` | Model provider for the Interactive Track; set both |
+| `OCTOG_LLM_TASK_BASE_URL` / `OCTOG_LLM_TASK_MODEL` | Model provider for the Background Track; set both |
+| `OCTOG_LLM_PROVIDER` / `OCTOG_LLM_TASK_PROVIDER` | Only `openai` or `openai-compatible` |
+| `OCTOG_LLM_API_KEY_ENV` / `OCTOG_LLM_TASK_API_KEY_ENV` | The **name** of the variable that holds the key; the key itself never appears in octog config |
 
 ```sh
 export OPENAI_API_KEY=sk-...
@@ -154,23 +161,23 @@ export OCTOG_LLM_PROVIDER=openai
 export OCTOG_LLM_API_KEY_ENV=OPENAI_API_KEY
 ```
 
-被 `*_API_KEY_ENV` 命名的变量必须真实存在于进程环境里；只给 endpoint 或只给 model 都会在
-启动前被拒绝。
+The variable named by `*_API_KEY_ENV` must exist in the process environment. An endpoint without a
+model, or a model without an endpoint, is rejected before startup.
 
 </details>
 
 <details>
-<summary>订阅 Watchdog 事件与读取 Inbox</summary>
+<summary>Subscribe to Watchdog events and read the Inbox</summary>
 
-`GET /api/watchdog/events` 以 Server-Sent Events 广播 `task_timeout`，载荷只含 Task id。
-每个订阅者有有界缓冲，慢消费者会跳过错过的事件；事件不重排、不回放，需要精确状态时回到
-Task API 重新同步。
+`GET /api/watchdog/events` streams `task_timeout` as Server-Sent Events; the payload carries only
+the Task id. Each subscriber has a bounded buffer and slow consumers skip missed events. Events are
+neither reordered nor replayed; resynchronize through the Task API when you need exact state.
 
 ```sh
 curl -N http://127.0.0.1:8080/api/watchdog/events
 ```
 
-Inbox 列出用户可见的通知意图，可以幂等地关闭或忽略：
+The Inbox lists user-visible notice intents and closes or ignores one idempotently:
 
 ```sh
 curl -s 'http://127.0.0.1:8080/api/inbox?limit=20'
@@ -178,38 +185,42 @@ curl -s -X POST http://127.0.0.1:8080/api/inbox/<intent_id>/close
 curl -s -X POST http://127.0.0.1:8080/api/inbox/<intent_id>/ignore
 ```
 
-默认没有外部通知通道，本地 Inbox 是当前唯一用户可见面。
+There is no external notice channel by default; the local Inbox is the only user-visible surface.
 
 </details>
 
-### 3. 用 Supervisor 做一次有界升级
+### 3. Run one bounded upgrade with the supervisor
 
-`octog-supervisor` 是一次有界的运行，不是守护进程。`anchor` 在候选版本已检出、稳定版本
-仍在运行时写入稳定锚点；`run` 以 `env_clear()` + 白名单启动新版本，用有界探活证明端口
-后面是本次启动、预期提交的进程。
+`octog-supervisor` is one bounded run, not a daemon. `anchor` writes the stable anchor while the
+candidate is checked out and the stable version still runs; `run` starts the new version with
+`env_clear()` plus an allow-list and proves with a bounded probe that the process behind the port
+is the one started now at the expected commit.
 
 ```sh
-# 1. 稳定版运行期间，在受管检出里写锚点
+# 1. Write the anchor in the managed checkout while the stable version runs
 ./target/release/octog-supervisor anchor --config /etc/octog/supervisor.conf
 
-# 2. 构建候选版本（带完整提交哈希），然后启动一次有界运行
+# 2. Build the candidate with the full commit hash, then start one bounded run
 OCTOG_COMMIT=$(git rev-parse HEAD) cargo build --locked --release
 ./target/release/octog-supervisor run --config /etc/octog/supervisor.conf
 ```
 
-只有新版本身份不匹配、且 E0–E6 全部可证明时，才会执行至多一次回退
-（`git reset --hard <anchor.commit>` → 一次重建 → 一次重启）；否则停止并输出脱敏诊断。
-配置表的必填项是 `managed_root`、`checkout`、`child_command`、`bind`，`run` 还需要
-`rebuild_command`；`bind` 必须等于转发给子进程的 `OCTOG_SERVICE_BIND`。
+A rollback (`git reset --hard <anchor.commit>` → one rebuild → one restart) happens only when the
+new version's identity mismatches and every condition E0–E6 is provable, and at most once;
+otherwise the supervisor stops with sanitized diagnostics. The required config keys are
+`managed_root`, `checkout`, `child_command` and `bind`; `run` also needs `rebuild_command`. `bind`
+must equal the `OCTOG_SERVICE_BIND` forwarded to the child.
 
-主服务启动失败的退出码：`2` 配置错误，`3` 数据目录被其他实例占用，`4` 监听地址被占用。
-完整配置表、退出码与 Windows 重建输出目录的做法见
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)「进程 Supervisor」。
+Startup failures of the main service exit with `2` (configuration), `3` (data directory leased by
+another instance) or `4` (listen address in use). See "Process supervisor" in
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the full config table, the exit codes and
+the Windows rebuild output-directory practice.
 
-### 4. 接入外部信号（可选）
+### 4. Ingest external signals (optional)
 
-设置 `OCTOG_SIGNAL_SOURCES_FILE` 后，octog 从一个 UTF-8 TOML 文件读取信号源、Notification Policy
-与 Evolution 配置。文件按严格逐行解析：未知键、缺失键或类型错误都在启动前拒绝。
+With `OCTOG_SIGNAL_SOURCES_FILE` set, octog reads signal sources, the Notification Policy and the evolution
+config from one UTF-8 TOML file. The file is parsed strictly: unknown keys, missing keys and type
+errors are rejected before startup.
 
 ```toml
 [[signal_sources]]
@@ -229,28 +240,30 @@ cooldown_secs = 300
 ```
 
 > [!NOTE]
-> SignalMonitor、Notification Policy、Notice 账本与 Evolution Skill/Tool/Core 都**没有 HTTP 入口**，只能在
-> 进程内通过 Composition 的专用访问器使用。字段、默认值与失败语义见
-> [docs/CONFIGURATION.md](docs/CONFIGURATION.md)。
+> The SignalMonitor, the Notification Policy, the notice ledger and evolution Skill/Tool/Core have **no HTTP
+> entry**; they are reachable only in-process through the Composition's dedicated accessors. See
+> [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for fields, defaults and failure
+> semantics.
 
-### 5. 安全与隐私
+### 5. Security and privacy
 
-- octog **不收集任何遥测**，仓库里没有上报代码。
-- 日志、事件与 Trace 不包含凭据、Token、完整 Prompt、模型输出或敏感路径；错误信息只输出
-  键名与脱敏原因。
-- 子进程以 `env_clear()` 启动，只获得显式白名单里的变量；Scoped Token 绑定 task / session
-  并带 TTL。
-- 安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告，不要开公开 issue。
+- octog **collects no telemetry**; the repository contains no reporting code.
+- Logs, events and traces carry no credentials, tokens, full prompts, model output or sensitive
+  paths; errors name only the key and a sanitized reason.
+- Child processes start with `env_clear()` and receive only the explicit allow-list. Scoped Tokens
+  are bound to a task / session and carry a TTL.
+- Report vulnerabilities privately per [SECURITY.md](SECURITY.md); do not open a public issue.
 
 ---
 
-## 扩展 octog
+## Extend octog
 
-octog 把能力边界与安全边界分开：`contracts/` 定义 Port，`runtime/` 执行状态机、锁、审批与
-账本，`adapters/` 隔离 Engine、模型、存储与外部信号。
+octog separates capability boundaries from safety boundaries: `contracts/` defines the Ports,
+`runtime/` enforces the state machine, locks, approvals and ledger, and `adapters/` isolate
+Engines, models, storage and external signals.
 
 ```
-bootstrap/      配置加载、composition root（唯一装配点）
+bootstrap/      config loading, composition root (the only wiring point)
   ├─ adapters/  engines(acp, llm) · mcp · storage · memory · signals · skills · worktree · gates · http · sandbox
   ├─ runtime/   interactive_track · background_track · resource_lock · approval_control · recovery
   ├─ kernel/    effort_router · tool_registry · event_bus
@@ -258,23 +271,26 @@ bootstrap/      配置加载、composition root（唯一装配点）
   └─ contracts/ ports · models · events · permissions · errors
 ```
 
-- **添加 Engine 或 Adapter**：实现 `src/contracts/` 里的 Port，放进 `src/adapters/` 对应目录。
-  依赖方向单向内聚——`contracts/` 不依赖任何基础设施 crate，`kernel/`、`domain/` 不依赖
-  `runtime/`、`adapters/`，SQLite 只出现在 `adapters/storage/`。这些规则由 `octog-archcheck`
-  强制，违规直接让 CI 失败。
-- **受控能力进化（RFC 0268）**：`[evolution]` 配置存在时才装配 Skill Tier 写入、Tool Docker
-  工具离线验证与 Core 核心变更（Runtime 自己的 Worktree + 四道 cargo 门禁 + 人工审批）。
-  Runtime 不含任何 `git merge` / `git push` 路径，合并由人在审批后手工完成。
+- **Add an Engine or an Adapter**: implement a Port from `src/contracts/` and place it under the
+  matching `src/adapters/` directory. Dependencies point inward only — `contracts/` depends on no
+  infrastructure crate, `kernel/` and `domain/` do not depend on `runtime/` or `adapters/`, and
+  SQLite appears only in `adapters/storage/`. `octog-archcheck` enforces these rules and fails CI
+  on a violation.
+- **Controlled evolution (RFC 0268)**: Skill Tier writes, Tool offline tool validation in Docker and
+  Core core changes (a Runtime-owned worktree, four cargo gates, then human approval) are assembled
+  only when `[evolution]` is configured. The Runtime contains no `git merge` / `git push` path;
+  a human merges after approval.
 
 ---
 
-## 贡献
+## Contributing
 
-欢迎贡献。先读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)（AI 宿主与人类
-贡献者共用的协作规则），再按 [.github/pull_request_template.md](.github/pull_request_template.md)
-开 PR。代码贡献请先开 issue 对齐目标与验收项。
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) (the
+collaboration rules shared by AI hosts and human contributors) first, then open a pull request
+using [.github/pull_request_template.md](.github/pull_request_template.md). For code changes,
+open an issue first to align on the goal and its acceptance criteria.
 
-提交前在根目录执行，全部必须通过：
+Run these from the repository root before pushing; all must pass:
 
 ```sh
 cargo fmt --all -- --check
@@ -284,23 +300,26 @@ cargo run --locked --quiet -p octog-archcheck
 cargo run --locked --quiet -p octog-archcheck --bin octog-test-isolation
 ```
 
-语言规则：代码与注释一律英文；PR 标题、正文与 commit message 一律英文；改 `README.md`
-必须同步改 `README.en.md`；RFC 中英各一份。
+Language rules: code and comments are English; PR titles, bodies, commit messages, Issues and
+Discussions are English; `README.md` (English) and `README.zh-CN.md` (Chinese) must stay in sync;
+operation guides are English-first with `.zh-CN.md` translations; every RFC ships in Chinese and
+English.
 
-### 文档
+### Documentation
 
-| 文档 | 内容 |
+| Document | Content |
 | --- | --- |
-| [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | 规格：状态机、锁、审批、账本、恢复的权威定义 |
-| [docs/API.md](docs/API.md) | 当前生产 HTTP API 与装配边界 |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | 配置入口与失败边界 |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 启动、验证、回滚与 Supervisor |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | 启动、Supervisor 与回滚排查 |
-| [docs/DATA_LAYOUT.md](docs/DATA_LAYOUT.md) | 数据目录、审计事实与禁止清理项 |
-| [docs/rfcs/](docs/rfcs/README.md) | 重大设计提案 |
+| [docs/PROJECT_SPEC.md](docs/PROJECT_SPEC.md) | The specification: authoritative state machine, locks, approval, ledger and recovery |
+| [docs/API.md](docs/API.md) | Current production HTTP API and wiring boundary |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Configuration surfaces and failure boundaries |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Startup, verification, rollback and the supervisor |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Startup, supervisor and rollback triage |
+| [docs/DATA_LAYOUT.md](docs/DATA_LAYOUT.md) | Data directory, durable facts and cleanup prohibitions |
+| [docs/rfcs/](docs/rfcs/README.en.md) | Substantial design proposals |
 
-规格与运维文档以中文为主。
+The operation guides also have Chinese translations (`*.zh-CN.md`). The specification is currently
+written in Chinese; its English translation is tracked separately.
 
-## 许可
+## License
 
-[Apache License 2.0](LICENSE)。
+[Apache License 2.0](LICENSE).

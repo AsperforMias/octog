@@ -1,73 +1,86 @@
-# octog 数据目录布局
+# octog data directory layout
 
-本文描述当前主服务和 Supervisor 在 `OCTOG_DATA_DIR` 下实际读写的运行数据。规格中的目标结构不是
-全部都已装配；这里只记录当前可观察路径，并把可清理与禁止清理分开。数据目录默认是平台 home 下的
-`~/.octog/workspace`。
+English | [简体中文](DATA_LAYOUT.zh-CN.md)
 
-## 顶层路径
+This document describes the runtime data that the current main service and Supervisor actually read
+and write under `OCTOG_DATA_DIR`. Not every target structure in the specification is wired yet; this
+page records only currently observable paths and separates safe cleanup from prohibited cleanup. The
+default data directory is `~/.octog/workspace` under the platform home.
 
-| 路径 | 创建者 | 内容 | 清理规则 |
+## Top-level paths
+
+| Path | Created by | Contents | Cleanup rule |
 | --- | --- | --- | --- |
-| `octog.db` | 主服务 | SQLite 主数据库。WAL 模式，`synchronous=FULL`，外键开启 | **禁止清理**。回滚、重建和排障都必须保留 |
-| `octog.db-wal` / `octog.db-shm` | SQLite | WAL companion files | 禁止单独删除。只在停机后按数据库整体备份或迁移 |
-| `octog.lock` | 主服务 | 数据目录 lease：`pid`、`boot_id`、`acquired_at_millis` | 只有确认记录的 pid 不属于 octog 后才可删除 |
-| `supervisor/` | Supervisor | 包含 `stable.json` 稳定锚点 | 只有确认要放弃回退能力时才人工处理；不要手工伪造内容 |
-| `skills/` | Evolution Skill，可配置 | Skill Tier 文件 | 只能通过 Skill Port 写入；不要当作普通目录清理 |
-| `evolution-audit/` | Evolution Skill，可配置 | 独立 Git 审计仓库 | append-only 审计事实，禁止清理 |
-| `tools/registry.json` | Evolution Tool，可配置 | 通过验证的工具目录摘要注册表 | 禁止手工改写摘要或绕过验证结果 |
-| `worktrees/` | Evolution Core，可配置 | Core Worktree 根 | 保留期清理只处理安全终态；人工挂起和异常内容必须先检查 |
+| `octog.db` | Main service | Primary SQLite database. WAL mode, `synchronous=FULL`, foreign keys enabled | **Do not delete.** Must be retained for rollback, rebuild, and troubleshooting |
+| `octog.db-wal` / `octog.db-shm` | SQLite | WAL companion files | Do not delete separately. Only back up or migrate the database as a whole after shutdown |
+| `octog.lock` | Main service | Data directory lease: `pid`, `boot_id`, `acquired_at_millis` | Delete only after confirming the recorded pid does not belong to octog |
+| `supervisor/` | Supervisor | Contains the `stable.json` stability anchor | Handle manually only when deliberately giving up rollback capability; never hand-forge contents |
+| `skills/` | Evolution Skill, configurable | Skill Tier files | Writable only through the Skill Port; do not treat as an ordinary directory to clean |
+| `evolution-audit/` | Evolution Skill, configurable | Standalone Git audit repository | Append-only audit facts; do not delete |
+| `tools/registry.json` | Evolution Tool, configurable | Registry of digests of validated tool directories | Do not hand-edit digests or bypass validation results |
+| `worktrees/` | Evolution Core, configurable | Core Worktree root | Retention cleanup only handles safe terminal states; inspect manually suspended or abnormal content first |
 
-`skills/` 等相对路径可通过 `[evolution]` 配置调整，但必须仍在 `OCTOG_DATA_DIR` 内；本表使用默认
-约定名。没有配置 `[evolution]` 时，这些路径不会被创建。
+Relative paths such as `skills/` can be adjusted through `[evolution]` configuration but must remain
+inside `OCTOG_DATA_DIR`; this table uses the default conventional names. When `[evolution]` is not
+configured, these paths are not created.
 
-## SQLite 表组
+## SQLite table groups
 
-数据库由 `migrations/0001_initial.sql` 到 `0014_domain_terminology.sql` 追加式创建；0014 在保留
-0010～0013 历史校验和的前提下升级既有 Signal、Notice 与 Evolution 行。按当前职责分组：
+The database is created incrementally by `migrations/0001_initial.sql` through
+`0014_domain_terminology.sql`; 0014 upgrades existing Signal, Notice, and Evolution rows while
+preserving the historical checksums of 0010–0013. Grouped by current responsibility:
 
-| 表组 | 表 | 作用 |
+| Table group | Tables | Purpose |
 | --- | --- | --- |
-| Task 生命周期 | `sessions`, `tasks`, `task_events`, `attempts` | Task、事件账本、attempt 与 session 绑定 |
-| 资源与审批 | `resource_locks`, `approvals`, `sandbox_tickets` | 资源锁、审批状态、Worktree 快照与一次性票据 |
-| 副作用账本 | `operations`, `idempotency_keys`, `operation_reviews` | 外部副作用执行记录、幂等键与人工核验 |
-| Outbox | `outbox` | 至少一次事件投递与消费侧幂等 |
-| Memory | `memory_fts`, `memory_fts_state` | Markdown Memory 的派生搜索索引；Markdown 仍是权威数据 |
-| Trusted host | `retention_orchestration_attempts`, `retention_orchestration_outcomes` | 保留编排 attempt、结果与审计游标 |
-| Signal | `external_signals`, `signal_source_state`, `signal_source_files` | 0-token 信号去重、source 状态与目录快照 |
-| Notice | `notice_topics`, `notice_intents`, `notice_operations`, `notice_decisions`, `notice_operation_reviews`, `notice_events` | Notification Policy、Inbox、通知投递、审查与事件账本 |
-| Evolution | `evolution_requests`, `evolution_audit` | Skill/Tool/Core 请求与 append-only 审计 |
-| 内部 | `engine_configs`, `_sqlx_migrations`, `sqlite_sequence` | Engine 身份元数据、迁移版本和 SQLite 内部状态 |
+| Task lifecycle | `sessions`, `tasks`, `task_events`, `attempts` | Task, event ledger, attempt, and session binding |
+| Resources and approval | `resource_locks`, `approvals`, `sandbox_tickets` | Resource locks, approval state, Worktree snapshots, and one-time tickets |
+| Side-effect ledger | `operations`, `idempotency_keys`, `operation_reviews` | External side-effect execution records, idempotency keys, and manual review |
+| Outbox | `outbox` | At-least-once event delivery with consumer-side idempotency |
+| Memory | `memory_fts`, `memory_fts_state` | Derived search index for Markdown Memory; Markdown remains the authoritative data |
+| Trusted host | `retention_orchestration_attempts`, `retention_orchestration_outcomes` | Retention orchestration attempts, outcomes, and audit cursor |
+| Signal | `external_signals`, `signal_source_state`, `signal_source_files` | 0-token signal deduplication, source state, and directory snapshots |
+| Notice | `notice_topics`, `notice_intents`, `notice_operations`, `notice_decisions`, `notice_operation_reviews`, `notice_events` | Notification Policy, Inbox, notice delivery, review, and event ledger |
+| Evolution | `evolution_requests`, `evolution_audit` | Skill/Tool/Core requests and append-only audit |
+| Internal | `engine_configs`, `_sqlx_migrations`, `sqlite_sequence` | Engine identity metadata, migration versions, and SQLite internal state |
 
-Task 状态、`task_events` 和 `outbox` 在同一个 `BEGIN IMMEDIATE` 事务内提交。不要通过外部脚本直接
-UPDATE 这些表；那会绕过状态机、锁、审批票据和副作用账本。
+Task state, `task_events`, and `outbox` are committed in the same `BEGIN IMMEDIATE` transaction. Do
+not UPDATE these tables directly through external scripts; that bypasses the state machine, locks,
+approval tickets, and side-effect ledger.
 
-## Evolution Worktree 边界
+## Evolution Worktree boundary
 
-Core Worktree 位于 `<data_dir>/<worktree_root>/<request_id>`，分支名为 `evolution/<request_id>`。Git
-还会在源仓库 `.git` 内写 `refs/heads/evolution/<request_id>` 和 Git 分配的
-`.git/worktrees/<allocated>`。这是刻意隔离：Runtime 不写用户源仓库的 index、工作区或 `HEAD`。
+A Core Worktree lives at `<data_dir>/<worktree_root>/<request_id>`, with branch name
+`evolution/<request_id>`. Git also writes `refs/heads/evolution/<request_id>` and the
+Git-allocated `.git/worktrees/<allocated>` inside the source repository's `.git`. This is deliberate
+isolation: the Runtime does not write the user's source repository index, working tree, or `HEAD`.
 
-自动保留期清理只在安全终态执行。以下内容永远不能自动删除：
+Automatic retention cleanup runs only in safe terminal states. The following content is never
+deleted automatically:
 
-- Worktree 中有未提交内容。
-- `target/` 之外存在被忽略文件。
-- 请求最终为 `NeedsHumanCheck`。
+- The Worktree has uncommitted content.
+- Ignored files exist outside `target/`.
+- The request ends in `NeedsHumanCheck`.
 
-遇到这些情况，先人工检查内容，再按需 `git worktree remove` 并删除对应 `evolution/*` 分支。
+In these cases, inspect the content manually first, then run `git worktree remove` as needed and
+delete the corresponding `evolution/*` branch.
 
-## Supervisor 锚点
+## Supervisor anchor
 
-`supervisor/stable.json` 只由 `octog-supervisor anchor` 在候选已检出且稳定版仍在运行时写入。内容是
-规范化 JSON：`commit`、`first_parent`、`recorded_at_millis`。Supervisor 回退前还会要求当时 `HEAD`
-等于 `anchor.first_parent`、`HEAD^` 等于 `anchor.commit`、工作区洁净且受管根关系成立。任何一项不成立
-都会拒绝回退；不要把锚点当作可编辑的配置开关。
+`supervisor/stable.json` is written only by `octog-supervisor anchor` when the candidate is checked
+out and the stable version is still running. Its content is canonical JSON: `commit`,
+`first_parent`, `recorded_at_millis`. Before rollback, the Supervisor also requires that the current
+`HEAD` equals `anchor.first_parent`, `HEAD^` equals `anchor.commit`, the working tree is clean, and
+the managed-root relationship holds. If any condition fails, rollback is refused; do not treat the
+anchor as an editable configuration switch.
 
-## 备份与迁移
+## Backup and migration
 
-- 备份前停止进程，保证 SQLite 主库与 WAL companion files 一致。
-- 保留 `_sqlx_migrations`。旧二进制遇到更高版本迁移会 `VersionMissing` 拒绝启动；迁移内容变化会
-  `VersionMismatch` 拒绝启动。这是 fail-closed，不要删除迁移记录来绕过。
-- Evolution 审计和副作用账本是持久事实；恢复时不能重放 `Executing` 或伪造 `Unknown`。
-- `worktrees/` 可能引用源仓库 `.git` 中的元数据。不要只删半个 Worktree；按 Git 的 Worktree 元数据
-  一起处理。
-
+- Stop the process before backing up so the primary SQLite database and WAL companion files are
+  consistent.
+- Preserve `_sqlx_migrations`. An older binary that encounters migrations from a higher version
+  refuses to start with `VersionMissing`; changed migration content refuses to start with
+  `VersionMismatch`. This is fail-closed; do not delete migration records to bypass it.
+- Evolution audit and the side-effect ledger are durable facts; recovery must not replay
+  `Executing` or fabricate `Unknown`.
+- `worktrees/` may reference metadata in the source repository's `.git`. Do not delete half a
+  Worktree; handle it together with Git's Worktree metadata.

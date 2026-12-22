@@ -52,6 +52,25 @@ RFC; but the following changes require a reviewed RFC first:
 The maintainers have the final say on whether an RFC is required; if a PR implements any of the
 above without an RFC, maintainers may require one before review continues.
 
+## Relationship with the spec: Discussion → RFC → implementation
+
+[docs/PROJECT_SPEC.md](../PROJECT_SPEC.md) is the single source of truth for requirements, but it
+is not the direct editing entry point for new feature designs. A design that has not been reviewed
+must not be written into the spec first; otherwise readers cannot tell an approved baseline from a
+proposal still under discussion. New capabilities follow this order:
+
+1. **Discussion** (optional): converge on direction and open questions in a GitHub Discussion. A
+   Discussion is not a design record and assigns no number.
+2. **RFC PR**: write the converged decisions into a bilingual RFC. Whenever the RFC touches a
+   contract the spec already defines (state machine, locks, approval tickets, side-effect ledger,
+   recovery semantics) or adds a new phase, the spec revision **must ship in the same RFC PR**,
+   not in a follow-up PR. Merging the RFC merges the spec update.
+3. **Implementation PR**: implement per the spec and the RFC. Historical phase records (§18 and
+   each phase's acceptance baseline) are never rewritten; new phases are appended.
+
+The RFC keeps the decision context, trade-offs and detailed acceptance contract; the spec keeps
+the merged current baseline and notes "introduced by RFC NNNN" in the relevant section.
+
 ## Before creating an RFC
 
 - Opening a GitHub issue first to discuss the problem and collect early feedback is recommended.
