@@ -82,7 +82,7 @@ RFC 0006 已定义 Phase 23 契约，但 Phase 23 未实现也未验收；根 `C
 - `dataset_kind`：`regression`（本阶段拒绝 Golden / Held-out）。
 - `schema_version`：整数，当前为 `1`；未知字段和未知 kind 一律校验失败。
 - `dataset_revision`：包含所执行 manifest 与 case 的 Git commit SHA。
-- `content_digest`：manifest 与 case 列表的 Canonical JSON 序列化的 SHA-256。
+- `content_digest`：manifest 与 case 列表的 Canonical JSON 序列化的 SHA-256；计算输入排除 `content_digest` 字段本身。
 - `cases`：有序 case 列表，每项包含 `case_id`、`origin`、`inputs`、`expected`。
 
 `case_id` 在同一 dataset revision 内唯一。`origin` 必须引用存在的受跟踪 test、issue、PR、RFC 或 commit。inputs 与
@@ -100,6 +100,20 @@ fail-closed。
 
 Grader 接收 case、捕获到的执行结果和只读上下文，返回确定性结论（`pass` / `fail` / `inconclusive`）和结构化脱敏原因。
 Grader 不得修改 workspace、调用外部系统、产生副作用或读取凭据。
+
+## Canonical digest convention
+
+数据集与报告的 `content_digest` 使用同一约定。摘要输入是 UTF-8 canonical JSON，并从被哈希 payload 中排除
+`content_digest` 字段。Canonical JSON 规则为：
+
+- object key 递归按 Unicode code point 升序排序；
+- 无无意义空白；
+- 整数不带小数部分或指数；
+- array 保持现有顺序；
+- string 使用 JSON escaping，且不存在 key 别名；
+- `null`、boolean 和 number 使用 JSON 字面形式。
+
+每个嵌套对象适用同一规则。实现不得哈希 provider-specific 序列化、文件系统元数据，或包含正在计算的 digest 的 payload。
 
 ## Evidence report schema
 
@@ -126,7 +140,8 @@ grader revision 是溯源字段，永远不是复合主键。
 
 1. `execution_id` 在每次完整运行内唯一；`case_result_id` 在其运行的每个 case 内唯一。
 2. `report_id` 在每份不可变报告内唯一；重复运行以及不同环境或配置不会合并为同一身份。
-3. `content_digest` 覆盖敏感数据过滤后的完整 normalized report payload。
+3. `content_digest` 覆盖敏感数据过滤后的完整 normalized report payload，并按 canonical digest convention 排除
+   `content_digest` 本身。
 4. 报告成功持久化后不可变。重跑生成新身份；修正生成引用旧 `report_id` 的新报告，不修改旧报告。
 
 `grader_results` 记录本次运行考虑的完整配置 grader 清单，包含 `grader_id`、`grader_revision`、`required`，以及
@@ -136,7 +151,7 @@ grader revision 是溯源字段，永远不是复合主键。
 
 required grader 集合由版本化 evaluator manifest 固定，其 content digest 属于 `evaluator_version`。Harness 必须在每次
 运行中完整加载 required 集合且每个 grader 恰好一次。缺失、重复、无法加载或不可信的 required grader 使运行变为
-`inconclusive`。required 集合为空非法。`pass` 要求所有 required grader 已运行且产生可信 `pass`；optional grader 可以
+`inconclusive`。Manifest 校验在运行开始前拒绝空 required 集合；该配置失败不生成报告或 `execution_id`。`pass` 要求所有 required grader 已运行且产生可信 `pass`；optional grader 可以
 补充发现，但不改变该规则。
 
 保留规则：
@@ -198,8 +213,8 @@ Release Gate 必须把 `inconclusive` 视为未通过。评估不从缺失或不
 - **T3**：L0 grader 能发现权限拒绝、非法状态转换、缺失账本记录和 replay 尝试；每项违规产生 `fail`。
 - **T4**：L1 grader 能发现公共 HTTP、FSM、存储或 Adapter 契约违例并产生 `fail`。
 - **T5**：执行中断、必要证据缺失和环境不满足产生 `inconclusive`；把 `inconclusive` 当作通过的 Release Gate 测试必须失败。
-- **T9**：required grader 缺失、重复、无法加载或不可信，或 required 集合为空时产生 `inconclusive`；每份报告记录完整
-  grader 清单和 required 状态。
+- **T9**：空 required 集合在 manifest 校验时失败，不生成报告或 `execution_id`；校验通过后 required grader 缺失、重复、
+  无法加载或不可信产生 `inconclusive`；每份报告记录完整 grader 清单和 required 状态。
 - **T10**：显式取消的运行不持久化报告或 `execution_id`；启动后失败的运行持久化 `inconclusive`。
 - **T6**：相同 commit 和 dataset revision 的两次运行产生两份不同报告；报告内容变化时 `content_digest` 变化并能发现篡改。
 - **T7**：已持久化报告不会被后续运行修改；修正产生引用旧 `report_id` 的新报告。

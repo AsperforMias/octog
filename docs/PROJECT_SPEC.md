@@ -2447,11 +2447,13 @@ Phase 23 不得为无上游 ACP bridge 的 harness 手写协议，不得自动�
 - 确定性 grader：只允许 `l0_invariant`（权限拒绝、禁止副作用、状态机合法性、账本完整性、重启不确定性、replay 拒绝）
   与 `l1_contract`（HTTP、FSM、存储、Adapter 公共契约）两个层级；Golden、Held-out、LLM-as-a-judge 和自动优化不在本阶段。
 - Evidence Report：`repo`、`commit_sha`、`evaluator_version`、`dataset_revision`、`dataset_content_digest`、
-  `grader_versions`、`runtime_config_digest`、`execution_environment`、`case_results`、`aggregate_scores`、
-  `evaluation_outcome`、`report_id`、`execution_id`、`content_digest`；报告成功持久化后不可变，重复运行不合并身份。
+  `grader_versions`、`grader_results`、`runtime_config_digest`、`execution_environment`、`case_results`、
+  `aggregate_scores`、`evaluation_outcome`、`verification_level`、`report_id`、`execution_id`、`content_digest`；
+  报告成功持久化后不可变，重复运行不合并身份；`content_digest` 使用统一 canonical digest convention，计算输入排除自身。
 - fail-closed 结果语义：`pass` 表示全部 required grader 满足要求；`fail` 表示至少一个 required grader 确认违例；
-  `inconclusive` 表示执行中断、必要证据缺失、环境不满足或 required grader 集合不完整/不可信，Release Gate 必须视为
-  未通过。required grader 集合由版本化 evaluator manifest 固定，报告记录完整 grader 清单与 required 状态。
+  `inconclusive` 表示执行中断、必要证据缺失、环境不满足或 required grader 不完整/不可信，Release Gate 必须视为未通过。
+  required grader 集合由版本化 evaluator manifest 固定；空 required 集合属于 manifest 校验失败，不生成报告；
+  报告记录完整 grader 清单与 required 状态。
 - 唯一验证层级标签：`contract`、`library`、`production wiring`、`real integration`；报告文本与验收摘要不得升级该标签。
 - 敏感数据规则对数据集与报告同等生效：raw prompt、raw model output、凭据、token 和敏感路径必须在持久化前拒绝或移除；
   无法证明安全时 fail-closed。
@@ -2817,8 +2819,9 @@ Phase 24 不得在 Phase 23 验收前验收；不得创建第二个外部副作�
 - 包含 raw prompt、raw model output、凭据、token 或敏感路径的报告持久化失败；数据集校验执行同一规则。
 - 每份报告只有一个合法验证层级标签；摘要不得升级 `contract`、`library`、`production wiring` 或 `real integration`。
 - Harness 无法证明 artifact 安全时持久化失败；产品 Runtime 的 Task、账本与审批事实不被写入。
-- required grader 缺失、重复、无法加载、不可信或集合为空时产生 `inconclusive`；显式取消不生成报告或 `execution_id`，
-  启动后失败生成 `inconclusive`；`case_results[]` 包含唯一 `case_result_id`、`case_id`、执行结果、grader 结果和脱敏证据引用。
+- 空 required grader 集合在 manifest 校验时失败且不生成报告；校验后 required grader 缺失、重复、无法加载或不可信产生
+  `inconclusive`；显式取消不生成报告或 `execution_id`，启动后失败生成 `inconclusive`；`case_results[]` 包含唯一
+  `case_result_id`、`case_id`、执行结果、grader 结果和脱敏证据引用。
 
 ## 18. Phase 0 历史执行任务
 

@@ -97,7 +97,8 @@ an immutable manifest with:
 - `dataset_kind`: `regression` (Golden / Held-out are rejected in this phase).
 - `schema_version`: integer, currently `1`; unknown fields and unknown kinds fail validation.
 - `dataset_revision`: the Git commit SHA containing the executed manifest and cases.
-- `content_digest`: SHA-256 over the canonical JSON serialization of the manifest and case list.
+- `content_digest`: SHA-256 over the canonical JSON serialization of the manifest and case list,
+  excluding the `content_digest` field from its own input.
 - `cases`: the ordered case list, each with `case_id`, `origin`, `inputs`, and `expected`.
 
 `case_id` is unique within the dataset revision. `origin` must reference an existing tracked test,
@@ -118,6 +119,22 @@ Graders receive the case, the captured execution result, and a read-only context
 deterministic verdict (`pass` / `fail` / `inconclusive`) with a structured, sanitized reason. A
 grader must not mutate the workspace, call external systems, create side effects, or read
 credentials.
+
+## Canonical digest convention
+
+Dataset and report `content_digest` values use one convention. The digest input is UTF-8 canonical
+JSON with the `content_digest` field excluded from the payload being hashed. Canonical JSON
+serializes:
+
+- object keys recursively in ascending Unicode code-point order;
+- no insignificant whitespace;
+- integers without a fractional part or exponent;
+- arrays in their existing order;
+- strings with JSON escaping and no key aliasing;
+- `null`, booleans, and numbers using their JSON literal forms.
+
+Every nested object follows the same rules. Implementations must not hash a provider-specific
+serialization, filesystem metadata, or a payload containing the digest being computed.
 
 ## Evidence report schema
 
@@ -146,7 +163,8 @@ Identity rules:
 1. `execution_id` is unique per complete run; `case_result_id` is unique per case within its run.
 2. `report_id` is unique per immutable report; repeated runs and differing environments or
    configurations never collapse into one identity.
-3. `content_digest` covers the complete normalized report payload after sensitive-data filtering.
+3. `content_digest` covers the complete normalized report payload after sensitive-data filtering,
+   excluding `content_digest` itself, under the canonical digest convention.
 4. A report is immutable after successful persistence. Reruns create new identities; corrections
    create a new report referencing the prior `report_id` without mutating it.
 
@@ -158,8 +176,9 @@ unique within `case_results[]`.
 
 The required-grader set is fixed by a versioned evaluator manifest, whose content digest is part of
 `evaluator_version`. The harness must load the complete required set exactly once per run. A
-missing, duplicate, unloadable, or untrusted required grader makes the run `inconclusive`. An
-empty required set is invalid. A `pass` requires every required grader to have run and produced a
+missing, duplicate, unloadable, or untrusted required grader makes the run `inconclusive`. Manifest
+validation rejects an empty required set before a run starts; this configuration failure produces
+no report or `execution_id`. A `pass` requires every required grader to have run and produced a
 trusted `pass`; optional graders may record additional findings without changing this rule.
 
 Retention rules:
@@ -237,8 +256,9 @@ and records exact-SHA evidence in the closing comment of its tracking issue.
   yields `fail`.
 - **T5**: interrupted execution, missing required evidence, and an unsatisfied environment produce
   `inconclusive`; a Release Gate treating `inconclusive` as passing fails the gate test.
-- **T9**: a missing, duplicate, unloadable, or untrusted required grader, or an empty required
-  set, produces `inconclusive`; every report records the complete grader list and required state.
+- **T9**: an empty required set fails manifest validation without a report or `execution_id`; a
+  missing, duplicate, unloadable, or untrusted required grader after validation produces
+  `inconclusive`; every report records the complete grader list and required state.
 - **T10**: an explicitly cancelled run persists no report or `execution_id`; a failed run after
   startup persists `inconclusive`.
 - **T6**: two runs with the same commit and dataset revision produce two distinct reports;
