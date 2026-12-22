@@ -77,23 +77,24 @@ RFC 0006 已定义 Phase 23 契约，但 Phase 23 未实现也未验收；根 `C
 
 ## Dataset schema
 
-数据集位于 `tools/octog-eval/datasets/`，用 Git 版本化。数据集目录包含不可变 manifest：
+数据集位于 `tools/octog-eval/datasets/`，用 Git 版本化。数据集目录包含只有语义内容的不可变 manifest：
 
 - `dataset_kind`：`regression`（本阶段拒绝 Golden / Held-out）。
 - `schema_version`：整数，当前为 `1`；未知字段和未知 kind 一律校验失败。
-- `dataset_revision`：包含所执行 manifest 与 case 的 Git commit SHA。
-- `content_digest`：manifest 与 case 列表的 Canonical JSON 序列化的 SHA-256；计算输入同时排除 `content_digest` 和
-  `dataset_revision`。
+- `content_digest`：manifest 与 case 列表的 Canonical JSON 序列化的 SHA-256；计算输入排除 `content_digest` 字段本身。
 - `cases`：有序 case 列表，每项包含 `case_id`、`origin`、`inputs`、`expected`。
 
-`case_id` 在同一 dataset revision 内唯一。`origin` 必须引用存在的受跟踪 test、issue、PR、RFC 或 commit。inputs 与
+`dataset_revision` 不是 manifest 字段。manifest 无法在不产生循环依赖的情况下包含容纳自身的 commit SHA。因此，Harness 在
+运行时从所在 Git checkout 或显式参数解析 `dataset_revision`，验证解析出的 commit 存在，且其跟踪的 manifest 与 case
+文件与实际执行文件逐字节一致，并把解析结果记录到 Evidence Report。
+
+`case_id` 在同一 dataset 内唯一。`origin` 必须引用存在的受跟踪 test、issue、PR、RFC 或 commit。inputs 与
 expectations 不得包含 raw prompt、raw model output、凭据、token 或敏感路径；无法证明 artifact 安全时，脱敏校验
 fail-closed。
 
-内容身份与 Git 身份相互独立。`content_digest` 只覆盖数据集的语义内容，因此计算摘要前排除 `dataset_revision`。这消除了
-循环依赖：commit SHA 依赖已提交的 manifest 字节，而 manifest 已包含 `content_digest`。校验时，Harness 必须独立验证
-`dataset_revision` 指向的 commit 存在，且包含实际执行的 manifest 与 case 文件。摘要不匹配、commit 缺失，或 revision
-所跟踪的数据集内容与执行内容不一致，都在评估运行开始前校验失败。
+因此内容身份与 Git 身份相互独立：`content_digest` 标识语义内容，`dataset_revision` 标识本次运行提供的 Git commit。
+摘要不匹配、revision 缺失或歧义、数据集未跟踪或已修改，或解析 commit 所跟踪的数据集内容与执行内容不一致，都在评估
+运行开始前校验失败。
 
 ## Grader interface
 
@@ -111,8 +112,7 @@ Grader 不得修改 workspace、调用外部系统、产生副作用或读取凭
 
 数据集与报告的 `content_digest` 使用同一约定。摘要输入是
 [RFC 8785（JSON Canonicalization Scheme，JCS）](https://www.rfc-editor.org/rfc/rfc8785) 输出的 UTF-8 字节；在
-canonicalization 之前从 payload 中排除 `content_digest`；dataset 还额外排除 `dataset_revision`。摘要是对这些 canonical
-字节计算的 SHA-256。
+canonicalization 之前从 payload 中排除 `content_digest`。摘要是对这些 canonical 字节计算的 SHA-256。
 
 实现必须遵循 RFC 8785，而不是 provider-specific JSON serializer，包括其递归 object key 排序、string 序列化和 number
 序列化。特别是，非整数数字使用 RFC 8785 section 3.2.2.3（基于 IEEE 754 binary64 的 ECMAScript
@@ -218,8 +218,8 @@ Release Gate 必须把 `inconclusive` 视为未通过。评估不从缺失或不
 # Test matrix
 
 - **T1**：数据集出现未知 kind、未知字段、重复 `case_id`、缺失 origin 或脱敏失败时，按精确路径拒绝。canonical digest
-  向量证明 dataset `content_digest` 同时排除自身和 `dataset_revision`。`dataset_revision` 指向的 commit 缺失，或其
-  跟踪的数据集内容与执行内容不一致时，在运行开始前校验失败。
+  向量证明 dataset `content_digest` 排除自身。包含 `dataset_revision` 的 manifest 被拒绝。`dataset_revision` 缺失或
+  歧义、数据集未跟踪或已修改，或解析 commit 跟踪的数据集内容与执行内容不一致时，在运行开始前校验失败。
 - **T2**：本阶段拒绝 Golden 与 Held-out dataset kind。
 - **T3**：L0 grader 能发现权限拒绝、非法状态转换、缺失账本记录和 replay 尝试；每项违规产生 `fail`。
 - **T4**：L1 grader 能发现公共 HTTP、FSM、存储或 Adapter 契约违例并产生 `fail`。
