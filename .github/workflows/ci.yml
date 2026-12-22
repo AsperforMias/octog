@@ -43,7 +43,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 7753a42701349ec01c2ef09fa0295200495f0acd
+          # Pin the trusted snapshot script to this repository's initial commit, which contains
+          # tools/pr-snapshot/scripts/pr_snapshot.py.
+          ref: b17ec248155354deafaf569746383704003bc84c
 
       - name: Verify GitHub CLI
         run: gh --version
