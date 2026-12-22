@@ -18,6 +18,7 @@
 - Context、Memory 和 Worktree。
 - 生产装配完整性：规格声明为可运行的能力必须从唯一 Composition Root 接入服务生命周期，并有端到端可达性证据。
 - 可选的 Zero-Cost 外部信号感知、安静优先主动触达与受控能力进化；这些能力在 Phase 19～22 分阶段实现，默认关闭且不得绕过既有权限、审批和副作用账本。
+- 可选的声明式多 Agent 与子会话编排（Phase 23）：目录级 YAML 声明一个 Agent，每个子 agent 是带父子谱系的持久化子 Task；派发与工具调用必须经过既有权限、审批、一次性票据与副作用账本，崩溃后不自动重放（RFC 0006）。
 
 设计原则：
 
@@ -32,7 +33,7 @@
 9. Phase 9 为 Operation Review 定义可信宿主接入契约；认证、授权与身份脱敏由宿主拥有，运行时不新增身份存储或权限模型。
 10. Phase 10 为已核验 Operation 定义宿主拥有的保留与清除契约；脱敏审查身份、脱敏证据引用、核验结论与核验时间是必须保留的最小审计记录。
 11. Phase 11 为 Phase 10 的宿主清除执行定义结果边界；宿主继续拥有目标选择、不可逆删除和失败证据，运行时不自动重试或改写人工核验事实。
-12. Phase 0～22 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
+12. Phase 0～23 必须按顺序实施，前一阶段验收通过后才能进入下一阶段。
 13. Phase 0～17 是已完成的历史交付基线；后续阶段不得通过重写旧阶段定义来掩盖装配或验证缺口。
 14. “契约存在”“库级实现”“生产装配”“真实外部验证”是四种不同状态，文档与阶段验收记录必须分别声明，不得把专项测试通过表述为主服务可达或生产可用。
 15. 主动性默认静默，自我进化默认禁止修改核心源码；任何新能力都必须先经过确定性门控，再进入既有 Permission、Approval、Operation Ledger 和人工核验边界。
@@ -113,7 +114,7 @@
           SQLite            Event Ledger       Outbox
 ```
 
-Phase 18～22 在上述执行主链之外增加两条受控链路，但不改变既有依赖方向：
+Phase 18～23 在上述执行主链之外增加三条受控链路，但不改变既有依赖方向：
 
 ```text
 External Sources -> Signal Watcher -> Signal Ledger -> Notification Policy -> Notice Outbox -> Delivery Adapters
@@ -126,6 +127,8 @@ Evolution Request -> Tier Classifier -> Skill Tier / Tool Tier / Core Tier
                                               +-> Restricted Process
 
 Process Supervisor -> boot identity health check -> one bounded rollback decision -> stop or stable service
+
+Agent directory (YAML) -> AgentSpec -> Orchestrator -> child Tasks (lineage, own worktree) -> Inbox -> parent wake-up
 ```
 
 约束：
@@ -133,6 +136,7 @@ Process Supervisor -> boot identity health check -> one bounded rollback decisio
 - Signal Watcher、Notification Policy 和 Evolution 分类只做确定性本地计算，不得为常驻轮询调用模型。
 - Notice Delivery 与任何进化执行都是外部副作用，必须复用 Operations Ledger；崩溃后无法确认结果时进入 `Unknown`，禁止自动重放。
 - Skill/Tool/Core 是能力变更等级，不替代 §14.1 的 Worktree/受限子进程隔离等级。
+- 子 Task 派发、`sys_*` 编排工具与外部 MCP 工具都是外部副作用，必须先经过 `PermissionHandler` 与 Operations Ledger；Agent 声明中任何关闭审批或沙箱的键在校验期拒绝（RFC 0006）。
 - Process Supervisor 与 Task Watchdog 是两个不同组件：前者监督服务进程启动与版本回退，后者只处理 Task 超时状态迁移。
 - 所有新增生产组件仍只能在 `bootstrap/composition_root.rs` 装配；“模块存在但主服务不可达”不得计为阶段交付完成。
 
@@ -931,6 +935,14 @@ Running
    |                |
    |                +-------> NeedsHumanCheck
    |
+   +-------> WaitingChildren   (Phase 23，RFC 0006)
+   |                |
+   |                +-------> Queued
+   |                |
+   |                +-------> NeedsHumanCheck
+   |                |
+   |                +-------> Cancelled
+   |
    +-------> Completed
    |
    +-------> Failed
@@ -961,10 +973,22 @@ NeedsHumanCheck
 | Running | Failed | 执行失败 |
 | Created / Queued / Running / WaitingApproval | Cancelled | 用户取消且取消流程完成 |
 | Running / WaitingApproval | NeedsHumanCheck | 无法安全自动恢复或需要人工判断 |
+| Running | WaitingChildren | Phase 23：brain turn 结束且仍有非终态子 Task（RFC 0006） |
+| WaitingChildren | Queued | Phase 23：子 Task 失败，或子 Task 完成且全部后代已终态；同批次合并为一次唤醒（RFC 0006） |
+| WaitingChildren | Cancelled | Phase 23：用户取消，且取消已向全部非终态后代传播 |
+| WaitingChildren | NeedsHumanCheck | Phase 23：等待超时、后代状态对账异常或取消无法完成 |
 | NeedsHumanCheck | Queued | 人工决定恢复，且重新校验通过 |
 | NeedsHumanCheck | Cancelled | 人工决定取消 |
 
 所有非法状态转换必须由 `domain/task_fsm.rs` 拒绝。
+
+`WaitingChildren`（Phase 23，RFC 0006）是父 Task 等待子 Task 的挂起态：进入时父 Attempt 已结束、资源锁已释放，
+唤醒后只能经 `Queued → Running` 由 Scheduler 重新获取锁并启动新 Attempt。子 Task 进入 `NeedsHumanCheck` 不是终态，
+不唤醒父 Task；子 Task 完成但仍有其他后代未终态时同样保持 `WaitingChildren`，事件只写入收件箱；同一批次多个子 Task 终态只合并为一次唤醒。
+`WaitingChildren` 没有人工恢复入口：人工介入经等待超时或对账异常转入 `NeedsHumanCheck`，再按 `NeedsHumanCheck → Queued` 恢复。
+挂起态没有执行权限，因此不存在
+`WaitingChildren → Completed` 直接边：父 Task 完成（要求全部后代终态）发生在被唤醒的新 Attempt 内，走既有的
+`Running → Completed`。
 
 `NeedsHumanCheck` 表示运行时无法证明可以安全自动继续，属于等待人工介入的挂起检查态，不是 Task 终态。Scheduler 不得自动重新入队；只有人工作出显式决策，并完成必要的重新规划、状态核验和安全检查后，才允许转入 `Queued`。人工也可以显式决定取消并转入 `Cancelled`。
 
@@ -1008,6 +1032,8 @@ Task 进入 `WaitingApproval` 或 `NeedsHumanCheck` 时：
 - Operation 与 Approval 都挂在 Attempt 上：判断「某次副作用是否已发生」不能跨 Attempt 借证据。
 - 进入 `NeedsHumanCheck` 后重新执行，属于新的 Attempt，而不是原 Attempt 的续跑。
 - Session 复用只允许发生在同一个 Attempt 内（Interactive Track 的会话池不受此约束，它没有 Task）。
+  唯一例外是 Phase 23 子 Task 的命名续聊：新 Attempt 可经 ACP session resume 恢复上一 Attempt 的会话上下文；
+  上一 Attempt 的 Token、权限上下文与 fencing token 不随之迁移（RFC 0006）。
 
 Phase 4 随持久化引入 `attempts` 表与 Attempt 生命周期，并将审批、一次性票据与 Operations 账本
 对齐到 Attempt。Phase 3 及此前阶段的代码里**没有** Attempt 这一实体，状态机仍以 Task 为唯一主体。
@@ -1921,6 +1947,7 @@ Docker Sandbox Adapter；其他任何路径都不得装配或自动选择它。
 | Quiet Proactivity and Notice Delivery | 现有 Tokio / SQLite / Axum | Phase 20（确定性门控、Inbox、Notice Outbox；具体外部通道需单独 RFC） |
 | Controlled Evolution | 现有 Worktree / Docker Sandbox / approval contracts | Phase 21（Skill/Tool/Core；不新增依赖；Tool 经既有 Docker `Sandbox` Port 验证；默认不允许 Core 自动合并，不新增隐式代码修改权；契约见 RFC 0268） |
 | Process Supervisor | 优先 Rust 标准库与现有 HTTP 能力 | Phase 22（boot identity、假活检测、单次受控回退；新增依赖前必须 RFC） |
+| Declarative Agent Orchestration | `yaml_serde 0.10.7`（YAML 组织维护的 `serde_yaml` 维护分支） | Phase 23（仅用于 Adapter 解析 Agent 声明目录；重复键报错、未知 tag 保留，满足 fail-closed 校验；契约见 RFC 0006） |
 
 依赖必须按阶段引入，不得在 Phase 0 提前添加尚未使用的重型 SDK。
 
@@ -2387,6 +2414,24 @@ Phase 21 不允许模型自行扩大权限、修改任务契约、关闭安全�
 
 Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实，不自动重放任何外部副作用，也不替代部署平台的进程管理器。
 
+### Phase 23：Declarative Agents and Sub-session Orchestration
+
+目标：以目录级 YAML（`spec_version: 1`）声明 Agent，由 octog 作为编排者把工作派发给运行在 ACP harness 上的子 agent；
+每个子 agent 是带父子谱系的持久化子 Task，复用既有审批、锁、票据、账本与启动对账，崩溃后不自动重放。契约见 RFC 0006。
+
+交付：
+
+- F1 声明与策略编译：YAML → 不可变 `AgentSpec`，fail-closed 校验（未知字段、未知枚举、`yolo`、`permission_mode: auto`、`sandbox`、`os_env.type`、`terminals`、`spawn.config_path` 一律拒绝）；策略只使用 octog 命名（`spawn_bounds`、`blast_radius`、`purpose_guard`），不引入上游模块路径作为策略 ID。
+- F2 子会话编排：子 Task 带 `parent_task_id`、`root_task_id` 与 `(parent_task_id, title)` 唯一槽；新增 `WaitingChildren` 状态与合并唤醒；`spawn_bounds` 按父 Attempt 计数并与子 Task 创建同事务；取消只级联到后代；父 Task 进入 `Completed` 前全部后代必须终态。
+- F3 Skill 读侧：`SkillCatalog` 只读发现并加载 `skills/<slug>/SKILL.md`，与 Evolution L1 写侧 `SkillFilePort` 分离。
+- Harness 接入机制：不新增 `EngineKind` 变体；外部 harness 名由 Adapter 别名映射；harness plugin 只是 ACP launcher 的数据来源，默认仅启用用户级 plugin，工作区级 plugin 默认禁用，启动强制 `env_clear` 并审计脱敏。
+- 治理增强：operator 常设授权只作为一次性票据的策略来源，不得绕过 `PermissionHandler`；`ask_timeout` 使用持久化 wall-clock 截止时间，超时转 `NeedsHumanCheck`；Attempt 互斥与 fencing token 由 octog 自建，不依赖桥拒绝。
+- 工具边界：外部副作用类 MCP 工具与 `sys_*` 工具必须经 octog 控制的工具边界（授权 → `Executing` → 上游调用 → 终态回写）；桥内 `session/request_permission` 不是放行权威。
+- octog 是唯一放行/合入权威：reviewer 只审查不可变快照，orchestrator 不暴露 merge 工具。
+- 验收以 `examples/polly` 只改白名单键为口径，证据记录在 Issue 关闭评论。
+
+Phase 23 不得为无上游 ACP bridge 的 harness 手写协议，不得自动重放任何派发或工具副作用，也不得以 Agent 声明放宽任何既有权限、审批或账本不变量。
+
 ## 17. 测试矩阵与验收标准
 
 ### 17.1 Phase 0
@@ -2720,9 +2765,20 @@ Phase 22 与 Task Watchdog 分离；Supervisor 不修改 Task/Operation 事实�
 - Supervisor 取消、子进程退出、超时与诊断输出有界且不泄露敏感环境。
 - archcheck 负控证明 Supervisor 不能依赖业务层或被 Core 修改。
 
+### 17.23 Phase 23
+
+- Agent 声明校验：白名单之外的任何上游键差异使 diff 测试失败；`yolo`、`permission_mode: auto`、任意深度 `sandbox` / `os_env.type`、`terminals`、`spawn.config_path`、未知策略名、缺失的 `tools.agents` 引用均被拒绝并报告精确路径。
+- `WaitingChildren` 合并唤醒：同批次多个子 Task 终态只产生一次父 Task 唤醒；子 Task 进入 `NeedsHumanCheck` 不唤醒父 Task；父取消向全部非终态后代传播，确认 worker 停止后才回收 worktree 与锁。
+- 并发 `spawn_bounds`：按父 Attempt 计数，重启后仍生效；并发派发不得突破上限。
+- 崩溃恢复：`Executing` 后、句柄写回前 kill，重启后 Operation 为 `Unknown`、不自动重放、无二次写入；`Queued` 子 Task 转 `NeedsHumanCheck`。
+- Attempt 互斥与 fencing：前一 Attempt 未确认停止时新派发返回 `Busy`；旧 fencing token 与 Scoped Token 的写入被拒绝。
+- 常设授权与审批超时：bundle 只能收紧，强制审批优先；`ask_timeout` 跨重启继续计时。
+- 工具边界：授权拒绝时上游零调用；放行时 `Executing` 与终态账本成对；工作区级 plugin 未显式启用不加载，坏 manifest 不影响其他 harness。
+- reviewer 只能访问 diff 快照；同模型 vendor 复核产生告警并要求 operator 显式放行。
+
 ## 18. Phase 0 历史执行任务
 
-本节保留 Phase 0 当时的执行任务，作为历史验收记录；它不再描述当前阶段，也不限制已完成的 Phase 1～17 或新增的 Phase 18～22。
+本节保留 Phase 0 当时的执行任务，作为历史验收记录；它不再描述当前阶段，也不限制已完成的 Phase 1～17 或新增的 Phase 18～23。
 
 本文件（`docs/PROJECT_SPEC.md`）是贯穿全部阶段的总规格，本节只是 **Phase 0 当时的任务约束**，
 不改变其他章节定义的长期要求。Phase 0 完成后本节的任务约束已经失效，后续阶段按 §16 的交付物与 §17 的

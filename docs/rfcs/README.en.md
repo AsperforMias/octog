@@ -104,6 +104,7 @@ the merged current baseline and notes "introduced by RFC NNNN" in the relevant s
 - [0269-phase22-immutable-process-supervisor.en.md](0269-phase22-immutable-process-supervisor.en.md): Phase 22 immutable process supervisor and single bounded rollback contract.
 - [0291-root-package-layout.en.md](0291-root-package-layout.en.md): Repository layout — the product package at the root; `crates/` only holds product crates that need isolation.
 - [0293-product-rename-octog.en.md](0293-product-rename-octog.en.md): Product rename — one name, octog, for crates, binaries, environment variables, tokens and metrics; no alias for the old name.
+- [0006-phase23-declarative-agent-orchestration.en.md](0006-phase23-declarative-agent-orchestration.en.md): Phase 23 proposal — agents declared by directory-level YAML, sub-agents as persisted child Tasks dispatched through the octog governance chain, accepted against `examples/polly` changed only on whitelisted keys.
 
 Phase 9–17 phase boundaries no longer keep standalone RFCs: those boundaries are fully
 captured by the Phase deliverables in spec §16 and by the source code, so the thin boundary

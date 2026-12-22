@@ -24,7 +24,7 @@ Closes #
 # Which Phase does this belong to?
 
 <!--
-Phase 0..22, per docs/PROJECT_SPEC.md §16. A PR must not implement work belonging to a
+Phase 0..23, per docs/PROJECT_SPEC.md §16. A PR must not implement work belonging to a
 later phase than the one currently accepted. Say so if it does.
 -->
 
