@@ -152,13 +152,21 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
                 let collision = names
                     .iter()
                     .find_map(|name| owner.get(*name).map(|claim| (*name, claim.clone())));
-                if let Some((name, claim)) = collision {
-                    let verdict = if claim.loaded {
-                        format!("name `{name}` already loaded from `{}`", claim.source_path)
+                if let Some((name, holder)) = collision {
+                    // Every other name this manifest declared stays reserved too, exactly as in
+                    // the built-in and rejected branches above: the colliding name is not the
+                    // only thing an operator-chosen source claimed.
+                    for claimed in names.iter().filter(|claimed| **claimed != name) {
+                        owner
+                            .entry((*claimed).to_string())
+                            .or_insert_with(|| claim(&source, false));
+                    }
+                    let verdict = if holder.loaded {
+                        format!("name `{name}` already loaded from `{}`", holder.source_path)
                     } else {
                         format!(
                             "name `{name}` is claimed by `{}`, which was rejected; not falling back to a lower-priority source",
-                            claim.source_path
+                            holder.source_path
                         )
                     };
                     load.audit.push(PluginLoadAudit {
@@ -166,7 +174,7 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
                         harness_id: descriptor.id.clone(),
                         enabled_by: source.enabled_by,
                         result: PluginLoadResult::Quarantined,
-                        reason: format!("{verdict} ({})", claim.enabled_by.as_str()),
+                        reason: format!("{verdict} ({})", holder.enabled_by.as_str()),
                     });
                     continue;
                 }
