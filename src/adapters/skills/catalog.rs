@@ -80,7 +80,15 @@ impl SkillCatalog {
             return Err(SkillCatalogError::LinkedSkillsDir);
         }
         let read = std::fs::read_dir(skills_dir).map_err(SkillCatalogError::ReadFailed)?;
-        let mut dirs: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
+        // Every entry must be read: an I/O error mid-iteration would otherwise drop Skills
+        // without a trace and hand back a catalog that looks complete.
+        let mut dirs: Vec<PathBuf> = read
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.path())
+                    .map_err(SkillCatalogError::ReadFailed)
+            })
+            .collect::<Result<_, _>>()?;
         dirs.sort();
         for dir in dirs {
             let shown = dir.display().to_string();
@@ -205,17 +213,31 @@ fn non_blank(value: &str, field: &'static str) -> Result<String, SkillRejection>
 }
 
 /// Splits `---\n<front>\n---\n<body>`; the front matter must open on the first line and close.
+///
+/// The closing delimiter must be a line of its own: exactly three dashes, optionally followed by
+/// whitespace, then the end of the line. `---invalid` or `----` are not delimiters, so a
+/// malformed document is rejected instead of being parsed with a shifted body.
 fn split_front_matter(text: &str) -> Result<(&str, &str), SkillRejection> {
     let rest = text
         .strip_prefix("---")
         .filter(|rest| rest.starts_with(['\n', '\r']))
         .ok_or(SkillRejection::InvalidFrontMatter)?;
-    let end = rest
-        .find("\n---")
-        .ok_or(SkillRejection::InvalidFrontMatter)?;
-    let front = &rest[..end];
-    let body = rest[end + "\n---".len()..].trim_start_matches(['\r', '\n']);
-    Ok((front, body))
+    let mut consumed = 0usize;
+    for line in rest.split_inclusive('\n') {
+        if is_closing_delimiter(line) {
+            let front = &rest[..consumed];
+            let body = rest[consumed + line.len()..].trim_start_matches(['\r', '\n']);
+            return Ok((front, body));
+        }
+        consumed += line.len();
+    }
+    Err(SkillRejection::InvalidFrontMatter)
+}
+
+/// Whether `line` (with its newline) is exactly `---` plus optional trailing whitespace.
+fn is_closing_delimiter(line: &str) -> bool {
+    let line = line.trim_end_matches(['\r', '\n']);
+    line.trim_end() == "---"
 }
 
 #[cfg(test)]
@@ -414,6 +436,30 @@ mod tests {
             "{:?}",
             catalog.rejected()
         );
+    }
+
+    /// Post-review P2 (round 2): the closing delimiter must be a complete line. A prefix match
+    /// on `\n---` accepted `---invalid` and shifted the rest into the body.
+    #[test]
+    fn a_malformed_closing_delimiter_is_rejected() {
+        for closing in ["---invalid", "----", "--- trailing-content"] {
+            let text = format!("---\nname: X\ndescription: d\n{closing}\nbody\n");
+            assert_eq!(
+                split_front_matter(&text),
+                Err(SkillRejection::InvalidFrontMatter),
+                "{closing:?} must not close the front matter"
+            );
+        }
+        // A well-formed delimiter still closes it, with or without CRLF and trailing spaces.
+        for text in [
+            "---\nname: X\n---\nbody\n",
+            "---\r\nname: X\r\n---\r\nbody\r\n",
+            "---\nname: X\n---  \nbody\n",
+        ] {
+            let (front, body) = split_front_matter(text).expect("well-formed document");
+            assert!(front.contains("name: X"), "{front:?}");
+            assert_eq!(body.trim(), "body", "{body:?}");
+        }
     }
 
     /// The repository's polly fixture (B-01) is discovered by the real catalog: three Skills,
