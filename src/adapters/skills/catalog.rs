@@ -92,14 +92,19 @@ impl SkillCatalog {
         dirs.sort();
         for dir in dirs {
             let shown = dir.display().to_string();
-            let is_link = std::fs::symlink_metadata(&dir)
-                .map(|metadata| is_link_metadata(&metadata))
-                .unwrap_or(true);
-            if is_link {
+            // One metadata read decides link, kind and (on failure) the error: an entry that
+            // vanished or cannot be stat'ed after enumeration is a read failure, not a link,
+            // and a plain file (`README.md`) is not a Skill at all rather than a bad slug.
+            let metadata =
+                std::fs::symlink_metadata(&dir).map_err(SkillCatalogError::ReadFailed)?;
+            if is_link_metadata(&metadata) {
                 catalog.rejected.push(RejectedSkill {
                     path: shown,
                     reason: SkillRejection::LinkedSkillDir,
                 });
+                continue;
+            }
+            if !metadata.is_dir() {
                 continue;
             }
             let Some(slug) = dir.file_name().and_then(|name| name.to_str()) else {
@@ -153,6 +158,7 @@ fn load_skill(dir: &Path, slug: &str) -> Result<SkillEntry, SkillRejection> {
     let mut description = None;
     let mut files: Vec<String> = Vec::new();
     let mut in_files = false;
+    let mut in_files_seen = false;
     for raw in front.lines() {
         let line = raw.trim_end();
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
@@ -173,12 +179,23 @@ fn load_skill(dir: &Path, slug: &str) -> Result<SkillEntry, SkillRejection> {
         let value = value.trim();
         in_files = false;
         match key {
-            NAME_KEY => name = Some(non_blank(value, NAME_KEY)?),
-            DESCRIPTION_KEY => description = Some(non_blank(value, DESCRIPTION_KEY)?),
-            FILES_KEY => {
-                if !value.is_empty() {
+            NAME_KEY => {
+                if name.is_some() {
                     return Err(SkillRejection::InvalidFrontMatter);
                 }
+                name = Some(non_blank(value, NAME_KEY)?);
+            }
+            DESCRIPTION_KEY => {
+                if description.is_some() {
+                    return Err(SkillRejection::InvalidFrontMatter);
+                }
+                description = Some(non_blank(value, DESCRIPTION_KEY)?);
+            }
+            FILES_KEY => {
+                if !value.is_empty() || in_files_seen {
+                    return Err(SkillRejection::InvalidFrontMatter);
+                }
+                in_files_seen = true;
                 in_files = true;
             }
             _ => return Err(SkillRejection::InvalidFrontMatter),
@@ -189,7 +206,12 @@ fn load_skill(dir: &Path, slug: &str) -> Result<SkillEntry, SkillRejection> {
         field: DESCRIPTION_KEY,
     })?;
     for reference in &files {
-        if validate_relative_path(reference).is_err() {
+        // Portable references only: a backslash is a separator on Windows and a plain
+        // character on Unix, so accepting it here would let the same Skill escape its tree when
+        // consumed on Windows. This check is deliberately local to the catalog; the shared
+        // validator also serves Evolution rollback, where previously applied Windows paths
+        // must keep validating.
+        if reference.contains('\\') || validate_relative_path(reference).is_err() {
             return Err(SkillRejection::InvalidReference {
                 reference: reference.clone(),
             });
@@ -460,6 +482,53 @@ mod tests {
             assert!(front.contains("name: X"), "{front:?}");
             assert_eq!(body.trim(), "body", "{body:?}");
         }
+    }
+
+    /// Follow-up review: duplicate front matter keys are ambiguous configuration and are
+    /// rejected instead of last-one-wins (or, for `files`, accumulation across sections).
+    #[test]
+    fn duplicate_front_matter_keys_are_rejected() {
+        for front in [
+            "name: A\nname: B\ndescription: d",
+            "name: A\ndescription: one\ndescription: two",
+            "name: A\ndescription: d\nfiles:\n  - a.md\nfiles:\n  - b.md",
+        ] {
+            let text = format!("---\n{front}\n---\nbody\n");
+            let dir = tempfile::TempDir::new().expect("temp");
+            skill(dir.path(), "x", &text);
+            assert_eq!(
+                load_skill(&dir.path().join("x"), "x"),
+                Err(SkillRejection::InvalidFrontMatter),
+                "{front:?}"
+            );
+        }
+    }
+
+    /// Follow-up review: a plain file directly under `skills/` is not a Skill and is neither
+    /// discovered nor reported as a bad slug.
+    #[test]
+    fn plain_files_under_skills_are_skipped() {
+        let dir = tempfile::TempDir::new().expect("temp");
+        let root = dir.path().join("skills");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("README.md"), "not a skill").expect("write");
+        std::fs::write(root.join("notes"), "not a skill").expect("write");
+        skill(&root, "ok", "---\nname: OK\ndescription: d\n---\nb\n");
+        let catalog = SkillCatalog::discover(&root).expect("readable skills dir");
+        assert_eq!(catalog.entries().len(), 1);
+        assert_eq!(catalog.entries()[0].slug, "ok");
+        assert!(catalog.rejected().is_empty(), "{:?}", catalog.rejected());
+    }
+
+    /// Follow-up review P2: the backslash rejection stays local to the catalog. The shared
+    /// validator also gates Evolution rollback, where a Windows-applied `docs\guide.md` must
+    /// keep validating or an `Applied` record could never be reverted. The catalog itself
+    /// still refuses such a reference (see `backslash_references_are_rejected_on_every_platform`).
+    #[cfg(windows)]
+    #[test]
+    fn the_shared_validator_still_accepts_windows_separators_for_rollback() {
+        let relative = validate_relative_path("docs\\guide.md").expect("rollback path validates");
+        assert_eq!(relative.to_forward_slash_string(), "docs/guide.md");
     }
 
     /// The repository's polly fixture (B-01) is discovered by the real catalog: three Skills,

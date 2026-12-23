@@ -65,13 +65,6 @@ pub fn validate_relative_path(path: &str) -> Result<RelativePath, SkillFileError
     if path.is_empty() || path.contains('\0') {
         return Err(SkillFileError::InvalidRelativePath);
     }
-    // A backslash is a separator on Windows and a plain character on Unix: accepting it here
-    // would let the same Skill string escape the Skills directory when it is later used on
-    // Windows (`..\..\x`). A portable Skill tree cannot contain one, so it is rejected on every
-    // platform (AGENTS.md test rules: no platform-dependent validation results).
-    if path.contains('\\') {
-        return Err(SkillFileError::InvalidRelativePath);
-    }
     let mut components = Vec::new();
     for component in Path::new(path).components() {
         match component {
