@@ -22,3 +22,4 @@ pub mod permissions;
 pub mod ports;
 pub mod sandbox;
 pub mod signals;
+pub mod skills;

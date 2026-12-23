@@ -84,6 +84,41 @@ pub struct SessionOptions {
     /// Only read-only local servers pass [`SessionOptions::validate_direct_mcp_mounts`];
     /// side-effecting servers must go through the governed MCP proxy.
     pub mcp_servers: Vec<DirectMcpServer>,
+    /// System prompt for the Session, applied by the Engine (RFC 0006 §1.4 capabilities).
+    ///
+    /// `None` lets the Engine use its own default. An Engine that cannot apply it ignores the
+    /// field; the ACP adapter sends it only when the agent advertises the capability.
+    pub system_prompt: Option<SystemPromptSpec>,
+    /// Skills to expose to the Session (RFC 0006 F3); slugs of discovered catalog entries.
+    pub skills: Vec<super::skills::SkillRef>,
+}
+
+/// A system prompt and how it should be combined with the Engine's own instructions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemPromptSpec {
+    /// `override` replaces, `append` adds to the Engine's instructions.
+    pub mode: SystemPromptMode,
+    /// Prompt text.
+    pub text: String,
+}
+
+/// How a system prompt is combined with the Engine's own instructions (RFC 0006 §1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemPromptMode {
+    /// Replace the Engine's own instructions.
+    Override,
+    /// Add to the Engine's own instructions.
+    Append,
+}
+
+impl SystemPromptMode {
+    /// Wire name used by the ACP `systemPrompt.mode`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Override => "override",
+            Self::Append => "append",
+        }
+    }
 }
 
 impl SessionOptions {
@@ -126,6 +161,8 @@ impl Default for SessionOptions {
             effort: EffortTier::Low,
             model: None,
             mcp_servers: Vec::new(),
+            system_prompt: None,
+            skills: Vec::new(),
         }
     }
 }
