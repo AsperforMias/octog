@@ -80,18 +80,20 @@ impl SkillCatalog {
             return Err(SkillCatalogError::LinkedSkillsDir);
         }
         let read = std::fs::read_dir(skills_dir).map_err(SkillCatalogError::ReadFailed)?;
-        let mut dirs: Vec<PathBuf> = read
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                std::fs::symlink_metadata(path)
-                    .map(|metadata| metadata.is_dir() && !is_link_metadata(&metadata))
-                    .unwrap_or(false)
-            })
-            .collect();
+        let mut dirs: Vec<PathBuf> = read.flatten().map(|entry| entry.path()).collect();
         dirs.sort();
         for dir in dirs {
             let shown = dir.display().to_string();
+            let is_link = std::fs::symlink_metadata(&dir)
+                .map(|metadata| is_link_metadata(&metadata))
+                .unwrap_or(true);
+            if is_link {
+                catalog.rejected.push(RejectedSkill {
+                    path: shown,
+                    reason: SkillRejection::LinkedSkillDir,
+                });
+                continue;
+            }
             let Some(slug) = dir.file_name().and_then(|name| name.to_str()) else {
                 catalog.rejected.push(RejectedSkill {
                     path: shown,
@@ -379,6 +381,14 @@ mod tests {
         assert_eq!(rejected.len(), 2, "{rejected:?}");
         assert!(rejected.iter().any(|p| p.ends_with("linked-dir")));
         assert!(rejected.iter().any(|p| p.ends_with("linked-skill")));
+        assert!(
+            catalog
+                .rejected()
+                .iter()
+                .any(|r| r.reason == SkillRejection::LinkedSkillDir),
+            "{:?}",
+            catalog.rejected()
+        );
     }
 
     /// Post-review P2: a backslash is a Windows separator; a reference that uses one must be

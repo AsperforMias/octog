@@ -27,6 +27,8 @@ pub struct SkillEntry {
 pub enum SkillRejection {
     /// The directory name is not a valid slug.
     InvalidSlug,
+    /// The Skill directory itself is a link (or a Windows reparse point).
+    LinkedSkillDir,
     /// `SKILL.md` is missing or cannot be read.
     MissingSkillFile,
     /// The front matter is absent, unterminated or not a `key: value` mapping.
@@ -48,6 +50,7 @@ impl SkillRejection {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::InvalidSlug => "invalid skill slug",
+            Self::LinkedSkillDir => "skill directory is a link",
             Self::MissingSkillFile => "SKILL.md is missing",
             Self::InvalidFrontMatter => "invalid front matter",
             Self::MissingField { .. } => "required front matter field is missing",
