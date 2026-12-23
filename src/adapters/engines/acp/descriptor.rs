@@ -317,4 +317,41 @@ mod tests {
             ReadinessStatus::Ready
         );
     }
+
+    /// Review P2 (round 3): readiness uses the real resolver, so a plugin whose launcher is an
+    /// explicit path that does not exist is `binary-missing`, and one that exists is `ready`.
+    #[test]
+    fn readiness_does_not_trust_an_explicit_launcher_path() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let present = dir.path().join("present-agent");
+        std::fs::write(&present, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        let missing = dir.path().join("missing-agent");
+        let descriptor = |command: String| HarnessDescriptor {
+            id: "acp:pi".to_string(),
+            aliases: vec!["pi".to_string()],
+            transport: HarnessTransport::AcpStdio,
+            command,
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            capabilities: HarnessCapabilities {
+                system_prompt: None,
+                mcp_injection: false,
+            },
+        };
+        let status = |plugins: &[HarnessDescriptor]| {
+            readiness(plugins)
+                .into_iter()
+                .find(|row| row.key == "pi")
+                .expect("pi row")
+                .status
+        };
+        assert_eq!(
+            status(&[descriptor(missing.display().to_string())]),
+            ReadinessStatus::NotReady(ReadinessReason::BinaryMissing)
+        );
+        assert_eq!(
+            status(&[descriptor(present.display().to_string())]),
+            ReadinessStatus::Ready
+        );
+    }
 }

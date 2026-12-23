@@ -282,10 +282,12 @@ fn engine_id_suffix(engine_id: &str) -> &str {
 
 /// Resolves `command` to a file the platform can actually launch, without spawning anything.
 ///
-/// A name containing a separator is used as given; a bare name is searched on `PATH`. On Windows
-/// every candidate is also tried with the `PATHEXT` suffixes, because `CreateProcessW` appends
-/// only `.exe` and npm ships `npx.cmd` — resolving `npx` alone would report a perfectly installed
-/// agent as missing (spec §5.2).
+/// A name containing a separator is used as given; a bare name is searched on `PATH`. Either way
+/// the result must be an existing file: an explicit path that names nothing is `None`, not a
+/// candidate that would only fail at `spawn()` (and would make readiness report a launcher that
+/// is not there). On Windows every candidate is also tried with the `PATHEXT` suffixes, because
+/// `CreateProcessW` appends only `.exe` and npm ships `npx.cmd` — resolving `npx` alone would
+/// report a perfectly installed agent as missing (spec §5.2).
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     let command = command.trim();
     if command.is_empty() {
@@ -293,7 +295,9 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     }
     let named = Path::new(command);
     if named.components().count() > 1 {
-        return launchable(named).into_iter().next();
+        return launchable(named)
+            .into_iter()
+            .find(|candidate| candidate.is_file());
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -474,6 +478,34 @@ mod tests {
     #[test]
     fn a_missing_command_does_not_resolve() {
         assert!(resolve_executable("octog-no-such-agent-binary-4c1f").is_none());
+    }
+
+    /// Review P2 (round 3): an explicit path is not taken on trust. A path that names nothing is
+    /// `None` (readiness must not report it), a path that names a file is returned as given, and
+    /// on Windows the `PATHEXT` spellings of an explicit path are honoured too.
+    #[test]
+    fn an_explicit_path_must_name_an_existing_file() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let missing = dir.path().join("missing-agent");
+        assert!(resolve_executable(&missing.display().to_string()).is_none());
+        assert!(resolve_executable("./missing-agent").is_none());
+
+        let present = dir.path().join("present-agent");
+        std::fs::write(&present, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        assert_eq!(
+            resolve_executable(&present.display().to_string()),
+            Some(present)
+        );
+
+        #[cfg(windows)]
+        {
+            let cmd = dir.path().join("npx-like.cmd");
+            std::fs::write(&cmd, b"@echo off\r\n").expect("write cmd");
+            assert_eq!(
+                resolve_executable(&dir.path().join("npx-like").display().to_string()),
+                Some(cmd)
+            );
+        }
     }
 
     /// npm installs `npx.cmd`, and `CreateProcessW` appends only `.exe`: without the `PATHEXT`
