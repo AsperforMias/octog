@@ -123,7 +123,11 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
     };
     for source in sources {
         let source_path = source.source_path.clone();
-        let harness_id = manifest_id(&source_path).unwrap_or_else(|| "<unreadable>".to_string());
+        let claimed = claimed_names(&source_path);
+        let harness_id = claimed
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "<unreadable>".to_string());
         match parse_manifest(&source_path) {
             Ok(descriptor) => {
                 let names = super::descriptor::names_of(&descriptor);
@@ -179,12 +183,13 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
                 load.descriptors.insert(descriptor.id.clone(), descriptor);
             }
             Err(reason) => {
-                // Reserve the id a rejected manifest still managed to declare, so no
-                // lower-priority source takes it over. A manifest whose id cannot be read
-                // claims nothing and therefore cannot affect unrelated plugins.
-                if harness_id != "<unreadable>" {
+                // Reserve every well-formed name a rejected manifest still managed to declare
+                // (its id and its aliases), so no lower-priority source takes any of them over.
+                // A manifest whose id cannot be read claims nothing and therefore cannot affect
+                // unrelated plugins.
+                for name in &claimed {
                     owner
-                        .entry(harness_id.clone())
+                        .entry(name.clone())
                         .or_insert_with(|| claim(&source, false));
                 }
                 load.audit.push(PluginLoadAudit {
@@ -225,14 +230,33 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// The `id` of a manifest, read loosely so a quarantined row can still name it.
-fn manifest_id(plugin_dir: &str) -> Option<String> {
-    let text = std::fs::read_to_string(Path::new(plugin_dir).join(MANIFEST_FILE)).ok()?;
-    let document = crate::adapters::agent_spec::parse_str(&text, plugin_dir).ok()?;
-    match document.get("id") {
-        Some(DocumentNode::Scalar(id)) => Some(id.clone()),
-        _ => None,
+/// The names a manifest claims, read loosely: its `id` first, then every well-formed alias
+/// (a non-empty string). Used for audit rows and to reserve names on rejection; nothing here
+/// decides whether the manifest is accepted.
+fn claimed_names(plugin_dir: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(Path::new(plugin_dir).join(MANIFEST_FILE)) else {
+        return Vec::new();
+    };
+    let Ok(document) = crate::adapters::agent_spec::parse_str(&text, plugin_dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if let Some(DocumentNode::Scalar(id)) = document.get("id")
+        && !id.trim().is_empty()
+    {
+        names.push(id.clone());
     }
+    if let Some(DocumentNode::Sequence(aliases)) = document.get("aliases") {
+        for alias in aliases {
+            if let DocumentNode::Scalar(alias) = alias
+                && !alias.trim().is_empty()
+                && !names.contains(alias)
+            {
+                names.push(alias.clone());
+            }
+        }
+    }
+    names
 }
 
 /// Parses and validates one `plugin.yaml` into a descriptor.
@@ -258,18 +282,19 @@ fn descriptor_from(document: &DocumentNode) -> Result<HarnessDescriptor, String>
         return Err("manifest must be a mapping".to_string());
     };
     for (key, _) in entries {
+        // A plugin is an ACP launcher only (D0); declaring servers or tools is a different
+        // boundary and must not ride in through a manifest. These are named explicitly so the
+        // audit reason says what was refused, not merely "unknown field".
+        if matches!(key.as_str(), "mcp" | "servers" | "tools" | "transport_args") {
+            return Err(format!(
+                "field `{key}` is not allowed in a harness plugin manifest (an ACP launcher only)"
+            ));
+        }
         if !matches!(
             key.as_str(),
             "id" | "transport" | "command" | "args" | "env" | "capabilities" | "aliases"
         ) {
             return Err(format!("unknown field `{key}`"));
-        }
-        // A plugin is an ACP launcher only (D0); declaring servers or tools is a different
-        // boundary and must not ride in through a manifest.
-        if matches!(key.as_str(), "mcp" | "servers" | "tools" | "transport_args") {
-            return Err(format!(
-                "field `{key}` is not allowed in a harness plugin manifest"
-            ));
         }
     }
 

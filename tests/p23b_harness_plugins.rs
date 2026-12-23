@@ -171,6 +171,39 @@ fn rejected_high_priority_manifest_reserves_its_id() {
     assert_eq!(loaded.list().len(), 1);
 }
 
+/// Review P2 (review-prs round): a rejected high-priority manifest reserves the *aliases* it
+/// declared too, so a lower-priority plugin cannot take an alias over and answer `resolve()` for
+/// a name the operator's chosen (but broken) plugin claimed.
+#[test]
+fn rejected_high_priority_manifest_reserves_its_aliases() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let cli_bad = write_plugin(
+        dir.path(),
+        "ws",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: \"\"\naliases: [\"pi\"]\n",
+    );
+    let user_other = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "other",
+        "id: acp:other\ntransport: acp-stdio\ncommand: other\naliases: [\"pi\"]\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let mut discovery = discovery(Some(&user));
+    discovery.cli_enabled.push(cli_bad.clone());
+    let loaded = load(&discovery);
+    assert!(loaded.list().is_empty(), "no plugin may answer for `pi`");
+    let loser = row(&loaded, &user_other);
+    assert_eq!(loser.result, PluginLoadResult::Quarantined);
+    assert!(loser.reason.contains("`pi`"), "{}", loser.reason);
+    assert!(loser.reason.contains("rejected"));
+    assert!(matches!(
+        resolve("pi", &loaded.list()),
+        Resolution::Unresolved(_)
+    ));
+}
+
 /// A rejected manifest whose id cannot be read at all claims nothing.
 #[test]
 fn unreadable_rejected_manifest_claims_nothing() {
@@ -347,10 +380,13 @@ fn plugin_manifest_rejects_mcp_and_non_acp_transport() {
     let loaded = load(&discovery(Some(&user)));
     assert!(loaded.list().is_empty());
     assert!(
-        row(&loaded, &mcp).reason.contains("unknown field `mcp`"),
+        row(&loaded, &mcp)
+            .reason
+            .contains("not allowed in a harness plugin manifest"),
         "{}",
         row(&loaded, &mcp).reason
     );
+    assert!(row(&loaded, &mcp).reason.contains("ACP launcher only"));
     assert!(row(&loaded, &transport).reason.contains("transport"));
 }
 
