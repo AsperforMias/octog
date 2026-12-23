@@ -232,7 +232,9 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 
 /// The names a manifest claims, read loosely: its `id` first, then every well-formed alias
 /// (a non-empty string). Used for audit rows and to reserve names on rejection; nothing here
-/// decides whether the manifest is accepted.
+/// decides whether the manifest is accepted. A manifest without a readable `id` claims nothing:
+/// an identity-less manifest must not be able to reserve aliases and quarantine unrelated
+/// plugins.
 fn claimed_names(plugin_dir: &str) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(Path::new(plugin_dir).join(MANIFEST_FILE)) else {
         return Vec::new();
@@ -240,12 +242,13 @@ fn claimed_names(plugin_dir: &str) -> Vec<String> {
     let Ok(document) = crate::adapters::agent_spec::parse_str(&text, plugin_dir) else {
         return Vec::new();
     };
-    let mut names = Vec::new();
-    if let Some(DocumentNode::Scalar(id)) = document.get("id")
-        && !id.trim().is_empty()
-    {
-        names.push(id.clone());
+    let Some(DocumentNode::Scalar(id)) = document.get("id") else {
+        return Vec::new();
+    };
+    if id.trim().is_empty() {
+        return Vec::new();
     }
+    let mut names = vec![id.clone()];
     if let Some(DocumentNode::Sequence(aliases)) = document.get("aliases") {
         for alias in aliases {
             if let DocumentNode::Scalar(alias) = alias

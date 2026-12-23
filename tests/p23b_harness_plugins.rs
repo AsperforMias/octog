@@ -228,6 +228,39 @@ fn unreadable_rejected_manifest_claims_nothing() {
     assert_eq!(row(&loaded, &user_pi).result, PluginLoadResult::Loaded);
 }
 
+/// Review follow-up (review-prs round): the invariant above also holds when the identity-less
+/// manifest declares aliases. Only the `id` makes a rejected manifest a claimant; without it
+/// the aliases claim nothing, so a broken manifest cannot quarantine an unrelated plugin.
+#[test]
+fn rejected_manifest_without_id_reserves_nothing_even_with_aliases() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let cli_bad = write_plugin(
+        dir.path(),
+        "ws",
+        "pi",
+        "transport: acp-stdio\ncommand: pi\naliases: [\"pi\"]\n",
+    );
+    let user_pi = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: pi\naliases: [\"pi\"]\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let mut discovery = discovery(Some(&user));
+    discovery.cli_enabled.push(cli_bad.clone());
+    let loaded = load(&discovery);
+    let bad = row(&loaded, &cli_bad);
+    assert_eq!(bad.result, PluginLoadResult::Quarantined);
+    assert_eq!(bad.harness_id, "<unreadable>");
+    let good = row(&loaded, &user_pi);
+    assert_eq!(good.result, PluginLoadResult::Loaded, "{}", good.reason);
+    assert!(matches!(
+        resolve("pi", &loaded.list()),
+        Resolution::Resolved(_)
+    ));
+}
+
 /// (a) + (b): a good user-level plugin is loaded; a bad one next to it is quarantined and the
 /// good one is unaffected.
 #[test]
