@@ -82,6 +82,7 @@ pub struct Config {
     signal_poll_interval: Duration,
     notification_policy: NotificationPolicyConfig,
     evolution: Option<EvolutionSettings>,
+    workspace_plugin_paths: Vec<PathBuf>,
 }
 
 /// Plain settings of one `[[signal_sources]]` entry; concrete adapters are built only by the
@@ -230,6 +231,7 @@ impl Config {
             signal_poll_interval: Duration::from_secs(300),
             notification_policy: NotificationPolicyConfig::default(),
             evolution: None,
+            workspace_plugin_paths: Vec::new(),
         }
     }
 
@@ -343,6 +345,8 @@ impl Config {
         };
         let evolution =
             signal_sources_file_evolution(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
+        let workspace_plugin_paths =
+            agent_defaults_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let (signal_sources, notification_policy) =
             signal_config_from_file(std::env::var_os(ENV_SIGNAL_SOURCES_FILE).as_deref())?;
         let chat = std::env::var(ENV_ENGINE_CHAT).ok();
@@ -417,6 +421,7 @@ impl Config {
             signal_poll_interval: Duration::from_secs(300),
             notification_policy,
             evolution,
+            workspace_plugin_paths,
         };
         config.resolve_evolution_paths()?;
         Ok(config)
@@ -425,6 +430,12 @@ impl Config {
     /// Data directory (Memory, Artifacts, Worktree and the database all live below it).
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Workspace harness plugin paths enabled by `[agent_defaults] workspace_plugin_paths`
+    /// (RFC 0006 §2.6 item 3, source priority 2). Paths are kept exactly as written.
+    pub fn workspace_plugin_paths(&self) -> &[PathBuf] {
+        &self.workspace_plugin_paths
     }
 
     /// SQLite database path: `${data_dir}/octog.db`.
@@ -864,6 +875,65 @@ fn is_evolution_table(line: &str) -> bool {
     )
 }
 
+/// Parses `[agent_defaults] workspace_plugin_paths = ["…", …]` from the settings file.
+///
+/// The table accepts exactly one key; any other key or value form is rejected instead of being
+/// ignored, so a misspelt path list never silently enables nothing (RFC 0006 §3.3).
+pub fn agent_defaults_from_toml(input: &str) -> Result<Vec<PathBuf>, ConfigError> {
+    let mut paths = None;
+    let mut inside = false;
+    for original in input.lines() {
+        let line = strip_comment(original).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            inside = line == "[agent_defaults]";
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(agent_defaults_error("entry", "expected field = value"));
+        };
+        if key.trim() != "workspace_plugin_paths" {
+            return Err(agent_defaults_error("field", "unknown field"));
+        }
+        if paths.is_some() {
+            return Err(agent_defaults_error("field", "duplicate field"));
+        }
+        let Some(list) = parse_string_list(value.trim()) else {
+            return Err(agent_defaults_error(
+                "workspace_plugin_paths",
+                "expected an array of strings",
+            ));
+        };
+        if list.iter().any(|path| path.trim().is_empty()) {
+            return Err(agent_defaults_error(
+                "workspace_plugin_paths",
+                "paths must not be empty",
+            ));
+        }
+        paths = Some(list.into_iter().map(PathBuf::from).collect());
+    }
+    Ok(paths.unwrap_or_default())
+}
+
+fn agent_defaults_from_file(path: Option<&OsStr>) -> Result<Vec<PathBuf>, ConfigError> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let bytes = std::fs::read(path).map_err(|_| agent_defaults_error("file", "cannot be read"))?;
+    let input =
+        String::from_utf8(bytes).map_err(|_| agent_defaults_error("file", "must be UTF-8"))?;
+    agent_defaults_from_toml(&input)
+}
+
+fn agent_defaults_error(field: &'static str, reason: &'static str) -> ConfigError {
+    ConfigError::InvalidAgentDefaults { field, reason }
+}
+
 /// Parses a single-line array of basic or literal TOML strings.
 fn parse_string_list(value: &str) -> Option<Vec<String>> {
     let inner = value.strip_prefix('[')?.strip_suffix(']')?.trim();
@@ -937,6 +1007,7 @@ pub fn signal_sources_from_toml(input: &str) -> Result<Vec<SignalSourceSettings>
         if line == "[notification_policy]"
             || line == "[notification_policy.quiet_hours]"
             || is_evolution_table(line)
+            || line == "[agent_defaults]"
         {
             if let Some(entry) = current.take() {
                 entries.push(entry);
@@ -1289,6 +1360,10 @@ pub fn notification_policy_from_toml(input: &str) -> Result<NotificationPolicyCo
             current_section = "evolution".to_string();
             continue;
         }
+        if line == "[agent_defaults]" {
+            current_section = "agent_defaults".to_string();
+            continue;
+        }
         if line.starts_with('[') {
             return Err(notification_policy_error(
                 "table",
@@ -1301,7 +1376,10 @@ pub fn notification_policy_from_toml(input: &str) -> Result<NotificationPolicyCo
                 "fields must follow a notification_policy table",
             ));
         }
-        if current_section == "signal_sources" || current_section == "evolution" {
+        if matches!(
+            current_section.as_str(),
+            "signal_sources" | "evolution" | "agent_defaults"
+        ) {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -1673,6 +1751,14 @@ pub fn default_data_dir_from(
 /// Configuration loading errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
+    /// The `[agent_defaults]` table violates RFC 0006 §2.6 item 3 and must stop startup.
+    #[error("invalid agent defaults configuration: {field}: {reason}")]
+    InvalidAgentDefaults {
+        /// Field or table defect.
+        field: &'static str,
+        /// Non-sensitive validation reason.
+        reason: &'static str,
+    },
     /// The configured signal source file cannot be loaded. The path is deliberately omitted.
     #[error("invalid signal source configuration file: {reason}")]
     InvalidSignalSourceFile {
@@ -1776,6 +1862,45 @@ fn apply_llm_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 0006 §2.6 item 3: the operator allowlist key lives in the shared settings file and the
+    /// three strict parsers of that file must all tolerate the table.
+    #[test]
+    fn agent_defaults_workspace_plugin_paths_are_parsed_and_tolerated() {
+        let input = "[agent_defaults]\nworkspace_plugin_paths = ['ws/a', \"ws/b\"]\n[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n";
+        let paths = agent_defaults_from_toml(input).expect("agent defaults");
+        assert_eq!(paths, vec![PathBuf::from("ws/a"), PathBuf::from("ws/b")]);
+        signal_sources_from_toml(input).expect("signal sources tolerate the table");
+        notification_policy_from_toml(input).expect("notification policy tolerates the table");
+        assert!(agent_defaults_from_toml("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn agent_defaults_rejects_unknown_duplicate_and_malformed_entries() {
+        for (input, field) in [
+            ("[agent_defaults]\nenable_all = true\n", "field"),
+            (
+                "[agent_defaults]\nworkspace_plugin_paths = []\nworkspace_plugin_paths = []\n",
+                "field",
+            ),
+            (
+                "[agent_defaults]\nworkspace_plugin_paths = 'ws'\n",
+                "workspace_plugin_paths",
+            ),
+            (
+                "[agent_defaults]\nworkspace_plugin_paths = ['']\n",
+                "workspace_plugin_paths",
+            ),
+            ("[agent_defaults]\nbroken\n", "entry"),
+        ] {
+            match agent_defaults_from_toml(input) {
+                Err(ConfigError::InvalidAgentDefaults { field: found, .. }) => {
+                    assert_eq!(found, field, "{input}")
+                }
+                other => panic!("{input}: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn signal_source_file_is_loaded_and_validated() {

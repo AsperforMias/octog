@@ -286,7 +286,7 @@ fn engine_id_suffix(engine_id: &str) -> &str {
 /// every candidate is also tried with the `PATHEXT` suffixes, because `CreateProcessW` appends
 /// only `.exe` and npm ships `npx.cmd` — resolving `npx` alone would report a perfectly installed
 /// agent as missing (spec §5.2).
-pub(crate) fn resolve_executable(command: &str) -> Option<PathBuf> {
+pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     let command = command.trim();
     if command.is_empty() {
         return None;

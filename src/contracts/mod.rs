@@ -13,6 +13,7 @@ pub mod events;
 pub mod evolution;
 pub mod evolution_core;
 pub mod evolution_skill;
+pub mod harness;
 pub mod memory;
 pub mod models;
 pub mod monitoring;
