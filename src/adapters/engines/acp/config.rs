@@ -293,8 +293,8 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     if command.is_empty() {
         return None;
     }
-    let named = Path::new(command);
-    if named.components().count() > 1 {
+    if names_a_path(command) {
+        let named = Path::new(command);
         return launchable(named)
             .into_iter()
             .find(|candidate| is_launchable(candidate));
@@ -303,6 +303,18 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     std::env::split_paths(&path)
         .flat_map(|dir| launchable(&dir.join(command)))
         .find(|candidate| is_launchable(candidate))
+}
+
+/// Whether `command` spells out a path rather than a bare name to look up on `PATH`.
+///
+/// The decision is made on the raw string: `Path::components()` normalises a leading `.` away,
+/// so `./agent` would have a single component and be mistaken for a bare `agent` to search on
+/// `PATH` — a launcher that is right there would then report as missing. Any separator
+/// (`/`, `\`, or the platform's) means "use it as given".
+fn names_a_path(command: &str) -> bool {
+    command.chars().any(|character| {
+        character == '/' || character == '\\' || std::path::is_separator(character)
+    })
 }
 
 /// Whether `candidate` is a regular file the platform can execute.
@@ -553,6 +565,49 @@ mod tests {
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
             .expect("chmod 755");
         assert_eq!(resolve_executable(&shown), Some(launcher));
+    }
+
+    /// Review P2 (round 6): the path / bare-name decision is made on the raw spelling. A leading
+    /// `.` is normalised away by `Path::components()`, so `./agent` must not be treated as the
+    /// bare name `agent`.
+    #[test]
+    fn a_dot_slash_command_is_a_path_not_a_bare_name() {
+        for path in [
+            "./agent",
+            ".\\agent",
+            "../agent",
+            "/bin/sh",
+            "dir/agent",
+            "C:\\x\\a",
+        ] {
+            assert!(names_a_path(path), "{path}");
+        }
+        for name in ["agent", "npx", ".hidden", "a.b", "..agent"] {
+            assert!(!names_a_path(name), "{name}");
+        }
+        // A `./` spelling is resolved as given, never searched on PATH. Cargo runs tests with
+        // the package root as cwd and that directory is not on PATH, so a launcher created there
+        // proves the explicit-path branch was taken. The process cwd is not changed (it is
+        // process-global and other tests in this binary depend on it).
+        let exe = format!(
+            "octog-launcher-probe-{}{}",
+            std::process::id(),
+            if cfg!(windows) { ".cmd" } else { "" }
+        );
+        let launcher = std::path::Path::new(&exe).to_path_buf();
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        let relative = format!(".{}{exe}", std::path::MAIN_SEPARATOR);
+        let found = resolve_executable(&relative);
+        let _ = std::fs::remove_file(&launcher);
+        let found = found.expect("a ./launcher must not be looked up on PATH");
+        // The resolved value keeps the `./` spelling: an explicit path is used as given.
+        assert_eq!(found.file_name(), launcher.file_name());
     }
 
     /// npm installs `npx.cmd`, and `CreateProcessW` appends only `.exe`: without the `PATHEXT`
