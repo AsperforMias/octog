@@ -84,6 +84,72 @@ fn alias_colliding_with_another_plugin_name_is_quarantined() {
     assert_eq!(loaded.audit.len(), 3);
 }
 
+/// Post-merge review P2: a manifest quarantined for a name collision keeps every other name it
+/// declared. The collision branch is the only quarantine branch that did not write `owner`, so
+/// a lower-priority source could take over the id and aliases an allowlisted plugin had claimed.
+#[test]
+fn collision_quarantined_manifest_reserves_its_other_names() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let cli_a = write_plugin(
+        dir.path(),
+        "ws/a",
+        "a",
+        "id: acp:a\ntransport: acp-stdio\ncommand: a\naliases: [\"shared\"]\n",
+    );
+    let allow_b = write_plugin(
+        dir.path(),
+        "ws/b",
+        "b",
+        "id: acp:b\ntransport: acp-stdio\ncommand: b\naliases: [\"shared\", \"beta\"]\n",
+    );
+    let user_c = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "c",
+        "id: acp:b\ntransport: acp-stdio\ncommand: c\n",
+    );
+    let user_d = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "d",
+        "id: acp:d\ntransport: acp-stdio\ncommand: d\naliases: [\"beta\"]\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let mut discovery = discovery(Some(&user));
+    discovery.cli_enabled.push(cli_a.clone());
+    discovery.allowlisted.push(allow_b.clone());
+    let loaded = load(&discovery);
+
+    let loser = row(&loaded, &allow_b);
+    assert_eq!(loser.result, PluginLoadResult::Quarantined);
+    assert!(loser.reason.contains("`shared`"), "{}", loser.reason);
+    assert_eq!(row(&loaded, &cli_a).result, PluginLoadResult::Loaded);
+
+    // `acp:b` is the allowlisted plugin's own id and `beta` is its alias: neither may be
+    // taken over by a lower-priority source.
+    let c = row(&loaded, &user_c);
+    assert_eq!(c.result, PluginLoadResult::Quarantined);
+    assert!(c.reason.contains("rejected"), "{}", c.reason);
+    let d = row(&loaded, &user_d);
+    assert_eq!(d.result, PluginLoadResult::Quarantined);
+    assert!(d.reason.contains("`beta`"), "{}", d.reason);
+
+    let ids: Vec<String> = loaded.descriptors.keys().cloned().collect();
+    assert_eq!(ids, vec!["acp:a".to_string()]);
+    // `shared` answers to its loaded owner `acp:a`; the allowlisted plugin's own names stay
+    // unresolved rather than falling back to a lower-priority source.
+    for name in ["acp:b", "beta"] {
+        assert!(
+            matches!(resolve(name, &loaded.list()), Resolution::Unresolved(_)),
+            "{name} must stay reserved"
+        );
+    }
+    assert!(matches!(
+        resolve("shared", &loaded.list()),
+        Resolution::Resolved(descriptor) if descriptor.id == "acp:a"
+    ));
+}
+
 /// Review P2: a plugin may not shadow a built-in id or one of the RFC aliases owned by a built-in.
 #[test]
 fn plugin_shadowing_a_builtin_name_is_quarantined() {
