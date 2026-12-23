@@ -882,8 +882,8 @@ fn is_evolution_table(line: &str) -> bool {
 pub fn agent_defaults_from_toml(input: &str) -> Result<Vec<PathBuf>, ConfigError> {
     let mut paths = None;
     let mut inside = false;
-    for original in input.lines() {
-        let line = strip_comment(original).trim();
+    for logical in logical_lines(input) {
+        let line = logical.trim();
         if line.is_empty() {
             continue;
         }
@@ -962,8 +962,79 @@ fn parse_string_list(value: &str) -> Option<Vec<String>> {
         if rest.is_empty() {
             return Some(strings);
         }
+        // TOML permits a trailing comma before the closing bracket.
+        if let Some(after) = rest.strip_prefix(',') {
+            if after.trim().is_empty() {
+                return Some(strings);
+            }
+            rest = after;
+            continue;
+        }
         rest = rest.strip_prefix(',')?;
     }
+}
+
+/// Joins physical lines into TOML logical lines.
+///
+/// A value may span physical lines while square brackets are open outside a string (an array
+/// of paths is naturally written one per line). Comments are stripped per physical line, which
+/// is safe because `strip_comment` is quote-aware. The result therefore never carries a
+/// comment into the array, and a `#` inside a quoted path is preserved.
+fn logical_lines(input: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut pending: Option<String> = None;
+    for original in input.lines() {
+        let stripped = strip_comment(original);
+        match pending.take() {
+            None => {
+                if brackets_open(stripped) {
+                    pending = Some(stripped.trim_end().to_string());
+                } else {
+                    lines.push(stripped.to_string());
+                }
+            }
+            Some(mut joined) => {
+                joined.push(' ');
+                joined.push_str(stripped.trim());
+                if brackets_open(&joined) {
+                    pending = Some(joined);
+                } else {
+                    lines.push(joined);
+                }
+            }
+        }
+    }
+    if let Some(unterminated) = pending {
+        // An unclosed array reaches the parser as-is and is rejected there with the field name.
+        lines.push(unterminated);
+    }
+    lines
+}
+
+/// Whether `line` has more `[` than `]` outside quoted strings.
+fn brackets_open(line: &str) -> bool {
+    let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in line.chars() {
+        if let Some(active) = quote {
+            if active == '"' && escaped {
+                escaped = false;
+            } else if active == '"' && character == '\\' {
+                escaped = true;
+            } else if active == character {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
 }
 
 /// Length of the quoted string that starts `text`, including both quotes.
@@ -1912,6 +1983,48 @@ mod tests {
                 }
                 other => panic!("{input}: {other:?}"),
             }
+        }
+    }
+
+    /// Review P2 (round 5): TOML arrays may span lines and end with a comma; comments inside the
+    /// array are stripped, a `#` inside a quoted path is not.
+    #[test]
+    fn agent_defaults_accepts_multiline_arrays() {
+        let input = "[agent_defaults]\nworkspace_plugin_paths = [\n    \"/ws/.octog/plugins/pi\",   # pi\n    '/ws/.octog/plugins/a#b',\n    \"/ws/codex\",\n]\n[[signal_sources]]\nid='docs'\nkind='feed'\nfeed_url='https://example.com/feed.json'\n";
+        let paths = agent_defaults_from_toml(input).expect("multiline array");
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/ws/.octog/plugins/pi"),
+                PathBuf::from("/ws/.octog/plugins/a#b"),
+                PathBuf::from("/ws/codex"),
+            ]
+        );
+        // The other strict parsers of the shared file still accept it.
+        signal_sources_from_toml(input).expect("signal sources");
+        notification_policy_from_toml(input).expect("notification policy");
+
+        let no_trailing = "[agent_defaults]\nworkspace_plugin_paths = [\n  \"a\",\n  \"b\"\n]\n";
+        assert_eq!(
+            agent_defaults_from_toml(no_trailing).unwrap(),
+            vec![PathBuf::from("a"), PathBuf::from("b")]
+        );
+        let trailing = "[agent_defaults]\nworkspace_plugin_paths = [\"a\",]\n";
+        assert_eq!(
+            agent_defaults_from_toml(trailing).unwrap(),
+            vec![PathBuf::from("a")]
+        );
+    }
+
+    #[test]
+    fn agent_defaults_rejects_an_unclosed_multiline_array() {
+        let input = "[agent_defaults]\nworkspace_plugin_paths = [\n  \"a\",\n  \"b\",\n";
+        match agent_defaults_from_toml(input) {
+            Err(ConfigError::InvalidAgentDefaults {
+                field: "workspace_plugin_paths",
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
         }
     }
 
