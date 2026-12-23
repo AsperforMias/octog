@@ -22,6 +22,32 @@ const DESCRIPTION_KEY: &str = "description";
 /// Front matter key listing files the Skill uses, one per `- path` entry.
 const FILES_KEY: &str = "files";
 
+/// Why the catalog could not be read at all.
+///
+/// A missing `skills_dir` is not an error (an agent directory without Skills is valid); a
+/// directory that exists but cannot be read is: silently treating it as empty would make prompt
+/// assembly proceed without the declared Skills and leave nothing to diagnose.
+#[derive(Debug)]
+pub enum SkillCatalogError {
+    /// `skills_dir` itself is a link: the operator pointed discovery somewhere else than the
+    /// directory it named.
+    #[non_exhaustive]
+    LinkedSkillsDir,
+    /// `skills_dir` exists but cannot be read (permissions, I/O error).
+    #[non_exhaustive]
+    ReadFailed(std::io::Error),
+}
+
+impl SkillCatalogError {
+    /// The path that failed, for audit rows; the error message carries no file contents.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::LinkedSkillsDir => "the skills directory is a link".to_string(),
+            Self::ReadFailed(error) => format!("the skills directory cannot be read: {error}"),
+        }
+    }
+}
+
 /// A discovered catalog: accepted Skills sorted by slug, rejected ones with their paths.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillCatalog {
@@ -36,15 +62,32 @@ impl SkillCatalog {
     ///
     /// A missing `skills_dir` yields an empty catalog rather than an error: an agent directory
     /// without Skills is valid.
-    pub fn discover(skills_dir: &Path) -> Self {
+    ///
+    /// Links are never followed: `skills_dir` itself must be a real directory and every Skill
+    /// directory and its `SKILL.md` must be real files, checked with `symlink_metadata` so a
+    /// link is rejected by what it is, not by where it points (RFC 0006: discovery never
+    /// follows a link).
+    pub fn discover(skills_dir: &Path) -> Result<Self, SkillCatalogError> {
         let mut catalog = Self::default();
-        let Ok(read) = std::fs::read_dir(skills_dir) else {
-            return catalog;
+        let metadata = match std::fs::symlink_metadata(skills_dir) {
+            Ok(metadata) => metadata,
+            // A missing directory is an empty catalog: an agent directory without Skills is
+            // valid, and the RFC says discovery never creates one.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(catalog),
+            Err(error) => return Err(SkillCatalogError::ReadFailed(error)),
         };
+        if is_link_metadata(&metadata) {
+            return Err(SkillCatalogError::LinkedSkillsDir);
+        }
+        let read = std::fs::read_dir(skills_dir).map_err(SkillCatalogError::ReadFailed)?;
         let mut dirs: Vec<PathBuf> = read
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
+            .filter(|path| {
+                std::fs::symlink_metadata(path)
+                    .map(|metadata| metadata.is_dir() && !is_link_metadata(&metadata))
+                    .unwrap_or(false)
+            })
             .collect();
         dirs.sort();
         for dir in dirs {
@@ -72,7 +115,7 @@ impl SkillCatalog {
             }
         }
         catalog.entries.sort_by(|a, b| a.slug.cmp(&b.slug));
-        catalog
+        Ok(catalog)
     }
 
     /// Accepted entries, sorted by slug.
@@ -88,7 +131,8 @@ impl SkillCatalog {
 
 fn load_skill(dir: &Path, slug: &str) -> Result<SkillEntry, SkillRejection> {
     let skill_file = dir.join(SKILL_FILE);
-    let metadata = std::fs::metadata(&skill_file).map_err(|_| SkillRejection::MissingSkillFile)?;
+    let metadata =
+        std::fs::symlink_metadata(&skill_file).map_err(|_| SkillRejection::MissingSkillFile)?;
     if !metadata.is_file() || is_link_metadata(&metadata) {
         return Err(SkillRejection::MissingSkillFile);
     }
@@ -207,7 +251,7 @@ mod tests {
             "skill-d",
             "---\nname: D\ndescription: traversal\nfiles:\n  - ../../etc/passwd\n---\nbody d\n",
         );
-        let catalog = SkillCatalog::discover(&root);
+        let catalog = SkillCatalog::discover(&root).expect("readable skills dir");
         let slugs: Vec<&str> = catalog.entries().iter().map(|e| e.slug.as_str()).collect();
         assert_eq!(slugs, vec!["skill-a", "skill-b"], "sorted by slug");
         assert_eq!(
@@ -244,8 +288,8 @@ mod tests {
                 &format!("---\nname: {slug}\ndescription: d\n---\nb\n"),
             );
         }
-        let first = SkillCatalog::discover(&root);
-        let second = SkillCatalog::discover(&root);
+        let first = SkillCatalog::discover(&root).expect("readable skills dir");
+        let second = SkillCatalog::discover(&root).expect("readable skills dir");
         assert_eq!(first, second);
         assert_eq!(
             first
@@ -264,7 +308,7 @@ mod tests {
         let root = dir.path().join("skills");
         skill(&root, "no-desc", "---\nname: x\n---\nb\n");
         std::fs::create_dir_all(root.join("empty")).expect("mkdir");
-        let catalog = SkillCatalog::discover(&root);
+        let catalog = SkillCatalog::discover(&root).expect("readable skills dir");
         assert!(catalog.entries().is_empty());
         let reasons: Vec<&SkillRejection> = catalog.rejected().iter().map(|r| &r.reason).collect();
         assert!(reasons.iter().any(|r| **r
@@ -282,8 +326,84 @@ mod tests {
     #[test]
     fn a_missing_skills_dir_is_an_empty_catalog() {
         let dir = tempfile::TempDir::new().expect("temp");
-        let catalog = SkillCatalog::discover(&dir.path().join("skills"));
+        let catalog = SkillCatalog::discover(&dir.path().join("skills"))
+            .expect("a missing dir is empty, not an error");
         assert!(catalog.entries().is_empty() && catalog.rejected().is_empty());
+    }
+
+    /// Post-review P1: the skills directory itself must not be a link — discovery would read
+    /// someone else's tree and present it as this agent's Skills.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_skills_dir_is_an_error() {
+        let dir = tempfile::TempDir::new().expect("temp");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("real")).expect("mkdir");
+        std::fs::write(
+            outside.join("real").join(SKILL_FILE),
+            "---\nname: Outside\ndescription: d\n---\nb\n",
+        )
+        .expect("write");
+        let skills = dir.path().join("skills");
+        std::os::unix::fs::symlink(&outside, &skills).expect("symlink");
+
+        let error = SkillCatalog::discover(&skills).expect_err("linked dir is rejected");
+        assert!(matches!(error, SkillCatalogError::LinkedSkillsDir));
+    }
+
+    /// Post-review P1: a symlinked Skill directory is not discovered (the link's target could
+    /// live anywhere), and a symlinked SKILL.md is rejected rather than read.
+    #[cfg(unix)]
+    #[test]
+    fn linked_skill_directories_and_files_are_never_followed() {
+        let dir = tempfile::TempDir::new().expect("temp");
+        let skills = dir.path().join("skills");
+        let outside = tempfile::TempDir::new().expect("outside");
+        std::fs::write(
+            outside.path().join(SKILL_FILE),
+            "---\nname: Outside\ndescription: secret\n---\nsecret body\n",
+        )
+        .expect("write outside");
+
+        std::fs::create_dir_all(skills.join("linked-dir")).expect("mkdir");
+        std::os::unix::fs::symlink(
+            outside.path().join(SKILL_FILE),
+            skills.join("linked-dir").join(SKILL_FILE),
+        )
+        .expect("symlink file");
+        std::os::unix::fs::symlink(outside.path(), skills.join("linked-skill")).expect("symlink");
+
+        let catalog = SkillCatalog::discover(&skills).expect("readable skills dir");
+        assert!(catalog.entries().is_empty(), "{:?}", catalog.entries());
+        let rejected: Vec<&String> = catalog.rejected().iter().map(|r| &r.path).collect();
+        assert_eq!(rejected.len(), 2, "{rejected:?}");
+        assert!(rejected.iter().any(|p| p.ends_with("linked-dir")));
+        assert!(rejected.iter().any(|p| p.ends_with("linked-skill")));
+    }
+
+    /// Post-review P2: a backslash is a Windows separator; a reference that uses one must be
+    /// rejected on every platform so the same Skill cannot escape the tree when its paths are
+    /// later consumed on Windows.
+    #[test]
+    fn backslash_references_are_rejected_on_every_platform() {
+        let dir = tempfile::TempDir::new().expect("temp");
+        let root = dir.path().join("skills");
+        skill(
+            &root,
+            "windows-ref",
+            "---\nname: W\ndescription: d\nfiles:\n  - ..\\..\\secret.txt\n---\nb\n",
+        );
+        let catalog = SkillCatalog::discover(&root).expect("readable skills dir");
+        assert!(catalog.entries().is_empty(), "{:?}", catalog.entries());
+        assert!(
+            matches!(
+                &catalog.rejected()[0].reason,
+                SkillRejection::InvalidReference { reference }
+                    if reference == "..\\..\\secret.txt"
+            ),
+            "{:?}",
+            catalog.rejected()
+        );
     }
 
     /// The repository's polly fixture (B-01) is discovered by the real catalog: three Skills,
@@ -291,7 +411,7 @@ mod tests {
     #[test]
     fn polly_fixture_skills_are_discovered() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/polly/skills");
-        let catalog = SkillCatalog::discover(&root);
+        let catalog = SkillCatalog::discover(&root).expect("readable skills dir");
         assert!(catalog.rejected().is_empty(), "{:?}", catalog.rejected());
         let slugs: Vec<&str> = catalog.entries().iter().map(|e| e.slug.as_str()).collect();
         assert_eq!(slugs, vec!["cross-review", "fanout", "investigate"]);
