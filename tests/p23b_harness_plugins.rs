@@ -127,6 +127,74 @@ fn duplicate_paths_under_one_source_are_parsed_once() {
     assert_eq!(row(&loaded, &ws).result, PluginLoadResult::Loaded);
 }
 
+/// Review P2 (round 2): a high-priority manifest that declares an id but fails validation still
+/// reserves that id; a lower-priority plugin of the same id is not loaded as a silent fallback,
+/// while a different-id user-level plugin is unaffected.
+#[test]
+fn rejected_high_priority_manifest_reserves_its_id() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let cli_bad = write_plugin(
+        dir.path(),
+        "agent/.octog/plugins",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: \"\"\n",
+    );
+    let user_pi = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: pi\n",
+    );
+    let user_other = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "other",
+        "id: acp:other\ntransport: acp-stdio\ncommand: other\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let mut discovery = discovery(Some(&user));
+    discovery.cli_enabled.push(cli_bad.clone());
+    let loaded = load(&discovery);
+
+    assert!(
+        loaded.descriptors.keys().all(|id| id != "acp:pi"),
+        "acp:pi must not fall back to the user-level plugin"
+    );
+    assert_eq!(row(&loaded, &cli_bad).result, PluginLoadResult::Quarantined);
+    let loser = row(&loaded, &user_pi);
+    assert_eq!(loser.result, PluginLoadResult::Quarantined);
+    assert!(loser.reason.contains("rejected"), "{}", loser.reason);
+    assert!(loser.reason.contains(&cli_bad.display().to_string()));
+    assert!(loser.reason.contains("cli-argument"));
+    // A different id is untouched.
+    assert_eq!(row(&loaded, &user_other).result, PluginLoadResult::Loaded);
+    assert_eq!(loaded.list().len(), 1);
+}
+
+/// A rejected manifest whose id cannot be read at all claims nothing.
+#[test]
+fn unreadable_rejected_manifest_claims_nothing() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let cli_bad = write_plugin(
+        dir.path(),
+        "agent/.octog/plugins",
+        "broken",
+        "transport: acp-stdio\ncommand: \"\"\n",
+    );
+    let user_pi = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: pi\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let mut discovery = discovery(Some(&user));
+    discovery.cli_enabled.push(cli_bad.clone());
+    let loaded = load(&discovery);
+    assert_eq!(row(&loaded, &cli_bad).result, PluginLoadResult::Quarantined);
+    assert_eq!(row(&loaded, &user_pi).result, PluginLoadResult::Loaded);
+}
+
 /// (a) + (b): a good user-level plugin is loaded; a bad one next to it is quarantined and the
 /// good one is unaffected.
 #[test]

@@ -98,16 +98,29 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
     // path (1) or (2) names, so an unenabled `.octog/plugins/<x>` is never even parsed (B-06 c1).
 
     let mut load = PluginLoad::default();
-    let mut owner: BTreeMap<String, (PluginEnablement, String)> = BTreeMap::new();
     let builtin_names: Vec<String> = super::descriptor::builtins()
         .iter()
         .flat_map(super::descriptor::names_of)
         .map(str::to_string)
         .collect();
-    // Every name a loaded descriptor answers to (id, aliases and the built-in aliases of that id)
-    // maps to the source that owns it. Sources are in priority order, so the first manifest
-    // claiming a name wins; a later manifest claiming *any* owned name is quarantined, which
-    // also catches an alias colliding with another plugin's id or alias.
+    // Every name a descriptor answers to (id, aliases and the built-in aliases of that id) maps
+    // to the highest-priority source that claimed it, **whether or not that manifest validated**.
+    // A rejected high-priority manifest still reserves its id: falling back to a lower-priority
+    // plugin of the same id would silently run an implementation the operator did not choose.
+    // The loser is quarantined with a reason that names the claimant's path and says whether
+    // that claimant loaded or was itself rejected.
+    #[derive(Clone)]
+    struct Claim {
+        enabled_by: PluginEnablement,
+        loaded: bool,
+        source_path: String,
+    }
+    let mut owner: BTreeMap<String, Claim> = BTreeMap::new();
+    let claim = |source: &HarnessPluginSource, loaded: bool| Claim {
+        enabled_by: source.enabled_by,
+        loaded,
+        source_path: source.source_path.clone(),
+    };
     for source in sources {
         let source_path = source.source_path.clone();
         let harness_id = manifest_id(&source_path).unwrap_or_else(|| "<unreadable>".to_string());
@@ -118,6 +131,11 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
                     .iter()
                     .find(|name| builtin_names.iter().any(|builtin| builtin == *name))
                 {
+                    for claimed in &names {
+                        owner
+                            .entry((*claimed).to_string())
+                            .or_insert_with(|| claim(&source, false));
+                    }
                     load.audit.push(PluginLoadAudit {
                         source_path,
                         harness_id: descriptor.id.clone(),
@@ -127,29 +145,29 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
                     });
                     continue;
                 }
-                let collision = names.iter().find_map(|name| {
-                    owner
-                        .get(*name)
-                        .map(|(winner_by, winner_path)| (*name, *winner_by, winner_path.clone()))
-                });
-                if let Some((name, winner_by, winner_path)) = collision {
+                let collision = names
+                    .iter()
+                    .find_map(|name| owner.get(*name).map(|claim| (*name, claim.clone())));
+                if let Some((name, claim)) = collision {
+                    let verdict = if claim.loaded {
+                        format!("name `{name}` already loaded from `{}`", claim.source_path)
+                    } else {
+                        format!(
+                            "name `{name}` is claimed by `{}`, which was rejected; not falling back to a lower-priority source",
+                            claim.source_path
+                        )
+                    };
                     load.audit.push(PluginLoadAudit {
                         source_path,
                         harness_id: descriptor.id.clone(),
                         enabled_by: source.enabled_by,
                         result: PluginLoadResult::Quarantined,
-                        reason: format!(
-                            "name `{name}` already loaded from `{winner_path}` ({})",
-                            winner_by.as_str()
-                        ),
+                        reason: format!("{verdict} ({})", claim.enabled_by.as_str()),
                     });
                     continue;
                 }
                 for name in &names {
-                    owner.insert(
-                        (*name).to_string(),
-                        (source.enabled_by, source_path.clone()),
-                    );
+                    owner.insert((*name).to_string(), claim(&source, true));
                 }
                 load.audit.push(PluginLoadAudit {
                     source_path,
@@ -160,13 +178,23 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
                 });
                 load.descriptors.insert(descriptor.id.clone(), descriptor);
             }
-            Err(reason) => load.audit.push(PluginLoadAudit {
-                source_path,
-                harness_id,
-                enabled_by: source.enabled_by,
-                result: PluginLoadResult::Quarantined,
-                reason,
-            }),
+            Err(reason) => {
+                // Reserve the id a rejected manifest still managed to declare, so no
+                // lower-priority source takes it over. A manifest whose id cannot be read
+                // claims nothing and therefore cannot affect unrelated plugins.
+                if harness_id != "<unreadable>" {
+                    owner
+                        .entry(harness_id.clone())
+                        .or_insert_with(|| claim(&source, false));
+                }
+                load.audit.push(PluginLoadAudit {
+                    source_path,
+                    harness_id,
+                    enabled_by: source.enabled_by,
+                    result: PluginLoadResult::Quarantined,
+                    reason,
+                });
+            }
         }
     }
     load.audit.sort_by_key(|row| row.enabled_by);
