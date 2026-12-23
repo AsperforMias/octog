@@ -7,5 +7,6 @@
 //! evolution ledger lives in `runtime::evolution_skill`.
 
 pub mod audit_repo;
+pub mod catalog;
 pub mod paths;
 pub mod store;

@@ -18,6 +18,7 @@
 //! explicit allowlist, an isolated HOME and its own process group, then hands the pipes to the SDK
 //! through `ByteStreams`, which the SDK documents as the supported way to plug in a transport.
 
+pub mod assembly;
 pub mod config;
 pub mod descriptor;
 mod events;
@@ -33,8 +34,8 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    CancelNotification, ContentBlock, InitializeRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -231,6 +232,7 @@ impl AcpSession {
             config: config.clone(),
             workdir,
             track: options.track,
+            options,
             session_id: Arc::new(Mutex::new(None)),
             events: Arc::new(Mutex::new(None)),
             text: Arc::new(Mutex::new(String::new())),
@@ -373,6 +375,9 @@ struct DriverState {
     config: AcpEngineConfig,
     workdir: PathBuf,
     track: Track,
+    /// The Session's declared options; `session/new` is assembled from them once the agent's
+    /// capabilities are known (RFC 0006 §2.6 item 4).
+    options: SessionOptions,
     session_id: Arc<Mutex<Option<String>>>,
     events: Arc<Mutex<Option<mpsc::Sender<AgentEvent>>>>,
     text: Arc<Mutex<String>>,
@@ -495,6 +500,8 @@ async fn run_session(
     let engine_id = state.engine_id;
     let handshake = state.config.handshake_timeout_value();
 
+    // Assigned on the only `initialize` outcome that does not return early.
+    let new_session;
     let initialized = timeout(
         handshake,
         cx.send_request(InitializeRequest::new(
@@ -537,15 +544,16 @@ async fn run_session(
         }
         Ok(Ok(response)) => {
             debug!(engine = engine_id, agent = ?response.agent_info, "acp handshake completed");
+            // The handshake is the only place the agent's capabilities are known; assemble the
+            // session request here so `systemPrompt` goes only to an agent that advertises it.
+            new_session = assembly::new_session_request(
+                &state.options,
+                &response.agent_capabilities.session_capabilities,
+            );
         }
     }
 
-    let new_session = timeout(
-        handshake,
-        cx.send_request(NewSessionRequest::new(state.workdir.clone()))
-            .block_task(),
-    )
-    .await;
+    let new_session = timeout(handshake, cx.send_request(new_session).block_task()).await;
     let session_id = match new_session {
         Err(_) => {
             report_handshake(
