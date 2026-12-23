@@ -19,17 +19,22 @@ See [config/octog.example.env](../config/octog.example.env) for a template. The 
 complete production configuration; there is no authentication or TLS, so do not expose the service
 to the public internet.
 
-## Main service environment variables
+## Environment variables
 
-### Base service
+### Base service and agent validation
 
 | Variable | Default | Semantics |
 | --- | --- | --- |
-| `OCTOG_DATA_DIR` | `~/.octog/workspace` under the platform home | Runtime data directory; should be configured as an absolute path. An explicit relative path resolves against the process working directory; when deriving only the default directory, a non-absolute `USERPROFILE` / `HOME` makes startup fail. Windows prefers `USERPROFILE`; POSIX prefers `HOME` |
+| `OCTOG_DATA_DIR` | `~/.octog/workspace` | Runtime data directory. Prefer an absolute path. Explicit relative paths resolve against the process working directory. Startup fails if the default is needed and no absolute home is available. |
+| `OCTOG_HOME` | `~/.octog` | `octog agents validate` discovers user plugins in `$OCTOG_HOME/plugins`. An unset or empty value selects the default. A relative value resolves against the process working directory. This setting leaves `OCTOG_DATA_DIR` unchanged. |
 | `OCTOG_SERVICE_BIND` | `127.0.0.1:8080` | HTTP listen address. Defaults to loopback; the code does not reject non-loopback values, so deployments must explicitly guarantee loopback-only binding |
 | `OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS` | `10000` | Graceful shutdown budget; must be greater than 0. Full shutdown lasts at most roughly 3× this value |
 | `OCTOG_BOOT_ID` | Randomly generated | 32-character hexadecimal boot identity. The Supervisor may inject it; ordinary deployments need not set it |
 | `OCTOG_COMMIT` | Injected at build time; defaults to `unknown` | Build commit reported by `/healthz`. The Supervisor's expected-identity check requires it to be 40 lowercase hexadecimal characters |
+
+For both defaults, `~` uses the first absolute home path available. Windows checks `USERPROFILE`
+then `HOME`. POSIX checks `HOME` then `USERPROFILE`. Without an absolute home, validation skips
+default user plugin discovery.
 
 ### Dual engines and model providers
 
