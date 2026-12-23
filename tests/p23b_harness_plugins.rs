@@ -228,6 +228,66 @@ fn unreadable_rejected_manifest_claims_nothing() {
     assert_eq!(row(&loaded, &user_pi).result, PluginLoadResult::Loaded);
 }
 
+/// Post-merge review P2: a manifest that fails strict YAML parsing (duplicate key) still
+/// declares exactly one `id`, and that id stays reserved: a lower-priority plugin of the same id
+/// must not load in its place.
+#[test]
+fn a_manifest_rejected_by_the_yaml_parser_still_reserves_its_single_id() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let cli_bad = write_plugin(
+        dir.path(),
+        "ws",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: pi\ncommand: another-pi\n",
+    );
+    let user_pi = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: pi\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let mut discovery = discovery(Some(&user));
+    discovery.cli_enabled.push(cli_bad.clone());
+    let loaded = load(&discovery);
+    let rejected = row(&loaded, &cli_bad);
+    assert_eq!(rejected.result, PluginLoadResult::Quarantined);
+    assert_eq!(rejected.harness_id, "acp:pi");
+    assert!(
+        loaded.list().is_empty(),
+        "no plugin may answer for `acp:pi`"
+    );
+    let loser = row(&loaded, &user_pi);
+    assert_eq!(loser.result, PluginLoadResult::Quarantined);
+    assert!(loser.reason.contains("rejected"), "{}", loser.reason);
+}
+
+/// Post-merge review P2: when a rejected manifest declares the same `id` more than once, or
+/// more than one distinct id, the claim is ambiguous and nothing is reserved.
+#[test]
+fn a_manifest_with_ambiguous_ids_claims_nothing() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let cli_bad = write_plugin(
+        dir.path(),
+        "ws",
+        "pi",
+        "id: acp:pi\nid: acp:other\ntransport: acp-stdio\ncommand: pi\ncommand: x\n",
+    );
+    let user_pi = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: pi\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let mut discovery = discovery(Some(&user));
+    discovery.cli_enabled.push(cli_bad.clone());
+    let loaded = load(&discovery);
+    let rejected = row(&loaded, &cli_bad);
+    assert_eq!(rejected.result, PluginLoadResult::Quarantined);
+    assert_eq!(row(&loaded, &user_pi).result, PluginLoadResult::Loaded);
+}
+
 /// Review follow-up (review-prs round): the invariant above also holds when the identity-less
 /// manifest declares aliases. Only the `id` makes a rejected manifest a claimant; without it
 /// the aliases claim nothing, so a broken manifest cannot quarantine an unrelated plugin.
