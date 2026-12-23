@@ -210,7 +210,7 @@ fn validation_error(file: &Path, error: AgentSpecError) -> anyhow::Error {
         AgentSpecError::Directory { .. } if file.ends_with("config.yaml") => {
             "cannot read or parse agent YAML".to_string()
         }
-        AgentSpecError::Directory { .. } => "cannot inspect agent directory".to_string(),
+        AgentSpecError::Directory { reason, .. } => reason,
         _ => error.to_string(),
     };
     anyhow::anyhow!("{}: {detail}", file.display())

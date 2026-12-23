@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::adapters::skills::paths::is_link_metadata;
 use crate::contracts::agent_spec::{AgentSpec, AgentSpecError, DocumentNode};
 use crate::kernel::agent_spec_validation::{self, AgentKind};
 
@@ -36,7 +37,8 @@ impl AgentDirectory {
     ///
     /// Reference integrity is enforced here because only the loader sees the filesystem:
     /// every `tools.agents` entry must have a peer, and a peer's `name` must equal its
-    /// directory. Nothing is executed and nothing is written.
+    /// directory. Direct entries in `agents/` must not be links, even for unreferenced peers.
+    /// Nothing is executed and nothing is written.
     pub fn load(root: &Path) -> Result<Self, AgentSpecError> {
         Self::load_located(root).map_err(|(_, error)| error)
     }
@@ -66,8 +68,15 @@ impl AgentDirectory {
         entries.sort();
         for entry in entries {
             let metadata = entry
-                .metadata()
+                .symlink_metadata()
                 .map_err(|error| (entry.clone(), directory(&display, &error)))?;
+            if is_link_metadata(&metadata) {
+                let error = AgentSpecError::Directory {
+                    path: entry.display().to_string(),
+                    reason: "linked agent entries are not allowed".to_string(),
+                };
+                return Err((entry, error));
+            }
             if !metadata.is_dir() {
                 continue;
             }

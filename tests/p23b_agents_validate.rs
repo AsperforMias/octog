@@ -107,6 +107,8 @@ fn usage_errors_do_not_start_the_service_and_no_arguments_still_use_service_conf
     let (_, err) = run(&mut octog(tmp.path()), 2);
     assert!(err.contains("OCTOG_SERVICE_BIND"), "{err}");
     for args in [
+        vec!["unknown"],
+        vec!["--unknown"],
         vec!["agents"],
         vec!["agents", "validate"],
         vec!["agents", "run", "project"],
@@ -123,6 +125,53 @@ fn usage_errors_do_not_start_the_service_and_no_arguments_still_use_service_conf
     ] {
         let (_, err) = run(octog(tmp.path()).args(args), 2);
         assert!(err.contains("octog agents validate"), "{err}");
+    }
+}
+
+fn worker(harness: &str) -> String {
+    format!(
+        "spec_version: 1\nname: worker\ndescription: test\n\
+         executor:\n  type: omnigent\n  config:\n    harness: {harness}\n\
+         prompt: PRIVATE_PROMPT\nos_env:\n  cwd: .\n"
+    )
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_peer_is_reported_even_when_unreferenced() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    write(dir, "outside/config.yaml", &worker("claude-sdk"));
+    let agents = dir.join("project").join("agents");
+    fs::create_dir_all(&agents).unwrap();
+    let link = agents.join("worker");
+    let target = dir.join("outside");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    for references in ["", "tools:\n  agents: [worker]\n"] {
+        write(dir, "project/config.yaml", &format!("{ROOT}{references}"));
+        let (out, err) = run(&mut validate(dir), 1);
+        assert!(
+            err.replace('\\', "/").contains("project/agents/worker:"),
+            "{err}"
+        );
+        assert!(
+            err.contains("linked agent") && !err.contains("outside"),
+            "{err}"
+        );
+        assert!(!out.contains("Validation passed"));
     }
 }
 
@@ -147,12 +196,7 @@ fn reports_root_and_peer_files_with_precise_field_paths() {
         ("unknown-worker", "executor.config.harness"),
         ("[", "YAML"),
     ] {
-        let peer = format!(
-            "spec_version: 1\nname: worker\ndescription: test\n\
-             executor:\n  type: omnigent\n  config:\n    harness: {change}\n\
-             prompt: PRIVATE_PROMPT\nos_env:\n  cwd: .\n"
-        );
-        write(dir, "project/agents/worker/config.yaml", &peer);
+        write(dir, "project/agents/worker/config.yaml", &worker(change));
         let (out, err) = run(&mut validate(dir), 1);
         assert!(
             err.replace('\\', "/").contains("agents/worker/config.yaml"),
@@ -248,6 +292,8 @@ fn user_plugins_are_discovered_and_workspace_plugins_require_explicit_enablement
     );
     let (out, _) = run(&mut validate(dir), 0);
     assert!(out.contains("custom -> acp:user"), "{out}");
+    let (out, _) = run(validate(dir).env("OCTOG_HOME", "user"), 0);
+    assert!(out.contains("custom -> acp:user"), "{out}");
 
     write(
         dir,
@@ -284,4 +330,5 @@ fn default_plugin_home_is_independent_of_the_project() {
     );
     let (out, _) = run(validate(dir).env_remove("OCTOG_HOME"), 0);
     assert!(out.contains("acp:local"), "{out}");
+    run(validate(dir).env("OCTOG_HOME", ""), 0);
 }

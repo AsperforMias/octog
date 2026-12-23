@@ -16,17 +16,21 @@
 示例模板见 [config/octog.example.env](../config/octog.example.env)。仓库不提供完整生产配置；
 没有认证和 TLS，不要把服务暴露到公网。
 
-## 主服务环境变量
+## 环境变量
 
-### 基础服务
+### 基础服务与 Agent 校验
 
 | 变量 | 默认 | 语义 |
 | --- | --- | --- |
-| `OCTOG_DATA_DIR` | 平台 home 下的 `~/.octog/workspace` | 运行数据目录，应配置为绝对路径。显式相对路径会按进程当前工作目录解析；仅默认目录推导时，非绝对 `USERPROFILE` / `HOME` 会让启动失败。Windows 优先使用 `USERPROFILE`；POSIX 优先使用 `HOME` |
+| `OCTOG_DATA_DIR` | `~/.octog/workspace` | 运行数据目录。建议使用绝对路径。显式设置的相对路径按进程当前工作目录解析。需要使用默认值时，如果找不到绝对路径形式的用户主目录，服务启动失败。 |
+| `OCTOG_HOME` | `~/.octog` | `octog agents validate` 在 `$OCTOG_HOME/plugins` 中查找用户插件。未设置或值为空时使用默认值。相对路径按进程当前工作目录解析。此设置不影响 `OCTOG_DATA_DIR`。 |
 | `OCTOG_SERVICE_BIND` | `127.0.0.1:8080` | HTTP 监听地址。默认是 loopback；代码不拒绝非 loopback 值，部署必须显式保证 loopback-only |
 | `OCTOG_SERVICE_SHUTDOWN_TIMEOUT_MS` | `10000` | 优雅停机预算，必须大于 0。完整停机最长约为该值的 3 倍 |
 | `OCTOG_BOOT_ID` | 随机生成 | 32 位十六进制 boot identity。Supervisor 可注入；普通部署无需设置 |
 | `OCTOG_COMMIT` | 编译期注入，缺省 `unknown` | `/healthz` 报告的构建提交。Supervisor 的预期身份检查要求它是 40 位小写十六进制 |
+
+上述两个默认值中的 `~` 取第一个可用的用户主目录绝对路径。Windows 先检查 `USERPROFILE`，再检查
+`HOME`。POSIX 先检查 `HOME`，再检查 `USERPROFILE`。如果找不到绝对路径，校验命令会跳过默认用户插件目录。
 
 ### 双引擎与模型提供方
 
