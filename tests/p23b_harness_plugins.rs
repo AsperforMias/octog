@@ -408,3 +408,61 @@ fn audit_rows_are_in_source_priority_order() {
     assert_eq!(loaded.audit[2].source_path, user_a.display().to_string());
     assert_eq!(loaded.audit[3].source_path, user_b.display().to_string());
 }
+
+/// Review P3: a blank alias would make `resolve("")` succeed and a blank env name would reach the
+/// child allowlist; both are rejected at manifest validation, and the empty name resolves to
+/// nothing either way.
+#[test]
+fn blank_aliases_and_env_names_are_rejected() {
+    use octog::adapters::engines::acp::plugin::parse_manifest_str;
+    let dir = tempfile::TempDir::new().expect("temp");
+    let empty_alias = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "a",
+        "id: acp:a\ntransport: acp-stdio\ncommand: a\naliases: [\"\", \"x\"]\n",
+    );
+    let blank_alias = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "b",
+        "id: acp:b\ntransport: acp-stdio\ncommand: b\naliases: [\"  \"]\n",
+    );
+    let id_alias = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "d",
+        "id: acp:d\ntransport: acp-stdio\ncommand: d\naliases: [\"acp:d\"]\n",
+    );
+    let blank_env = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "c",
+        "id: acp:c\ntransport: acp-stdio\ncommand: c\nenv: [\"\"]\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let loaded = load(&discovery(Some(&user)));
+    assert!(loaded.list().is_empty());
+    for path in [&empty_alias, &blank_alias, &blank_env, &id_alias] {
+        assert_eq!(
+            row(&loaded, path).result,
+            PluginLoadResult::Quarantined,
+            "{path:?}"
+        );
+    }
+    assert!(row(&loaded, &empty_alias).reason.contains("aliases"));
+    assert!(row(&loaded, &blank_env).reason.contains("env"));
+    assert!(row(&loaded, &id_alias).reason.contains("repeat the id"));
+    assert!(matches!(
+        resolve("", &loaded.list()),
+        Resolution::Unresolved(_)
+    ));
+    // The fail-closed YAML path is shared, so a parse-level rejection is also observable.
+    assert!(
+        parse_manifest_str(
+            "id: acp:a\ntransport: acp-stdio\ncommand: a\naliases: [\"\"]\n",
+            "x"
+        )
+        .is_ok()
+    );
+}

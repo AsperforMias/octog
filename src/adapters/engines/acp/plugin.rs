@@ -302,28 +302,13 @@ fn descriptor_from(document: &DocumentNode) -> Result<HarnessDescriptor, String>
             .collect::<Result<_, _>>()?,
         Some(_) => return Err("args must be a list of strings".to_string()),
     };
-    let env_allowlist = match document.get("env") {
-        None => Vec::new(),
-        Some(N::Sequence(items)) => items
-            .iter()
-            .map(|item| match item {
-                N::Scalar(text) => Ok(text.clone()),
-                _ => Err("env must be a list of strings".to_string()),
-            })
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err("env must be a list of strings".to_string()),
-    };
-    let aliases = match document.get("aliases") {
-        None => Vec::new(),
-        Some(N::Sequence(items)) => items
-            .iter()
-            .map(|item| match item {
-                N::Scalar(text) => Ok(text.clone()),
-                _ => Err("aliases must be a list of strings".to_string()),
-            })
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err("aliases must be a list of strings".to_string()),
-    };
+    let env_allowlist = non_empty_string_list(document, "env")?;
+    let aliases = non_empty_string_list(document, "aliases")?;
+    // An alias that repeats the id adds a second spelling of a name the descriptor already
+    // owns; the name index would then see the same plugin claim a name twice.
+    if let Some(alias) = aliases.iter().find(|alias| **alias == id) {
+        return Err(format!("aliases must not repeat the id `{alias}`"));
+    }
     let capabilities = match document.get("capabilities") {
         None => HarnessCapabilities {
             system_prompt: None,
@@ -375,5 +360,26 @@ fn required_scalar(document: &DocumentNode, key: &str) -> Result<String, String>
         Some(DocumentNode::Scalar(value)) if !value.is_empty() => Ok(value.clone()),
         Some(DocumentNode::Null) | None => Err(format!("required field `{key}` is missing")),
         Some(_) => Err(format!("`{key}` must be a non-empty string")),
+    }
+}
+
+/// An optional list of non-empty, non-blank strings.
+///
+/// A blank entry would become a name: an empty alias would make `resolve("")` succeed, and an
+/// empty env name would be carried into the child environment allowlist.
+fn non_empty_string_list(document: &DocumentNode, key: &str) -> Result<Vec<String>, String> {
+    match document.get(key) {
+        None => Ok(Vec::new()),
+        Some(DocumentNode::Sequence(items)) => items
+            .iter()
+            .map(|item| match item {
+                DocumentNode::Scalar(text) if !text.trim().is_empty() => Ok(text.clone()),
+                DocumentNode::Scalar(_) => {
+                    Err(format!("`{key}` entries must not be empty or blank"))
+                }
+                _ => Err(format!("`{key}` must be a list of strings")),
+            })
+            .collect(),
+        Some(_) => Err(format!("`{key}` must be a list of strings")),
     }
 }
