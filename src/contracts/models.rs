@@ -87,6 +87,8 @@ impl fmt::Display for EffortTier {
 ///
 /// `Completed` / `Failed` / `Cancelled` are terminal; `NeedsHumanCheck` is **not** terminal,
 /// it is a suspended state that stops automatic execution and waits for a human decision.
+/// `WaitingChildren` is not terminal either: the parent Attempt has ended and the Task waits for
+/// child Task terminal events (spec §8.2, RFC 0006 §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskStatus {
     /// Created, not yet queued.
@@ -105,11 +107,14 @@ pub enum TaskStatus {
     Cancelled,
     /// Cannot be proven safe to continue automatically; suspended pending human decision.
     NeedsHumanCheck,
+    /// Phase 23: the brain's turn ended with non-terminal descendants; the parent Attempt has
+    /// ended, holds no resource locks and has no execution authority until it is woken.
+    WaitingChildren,
 }
 
 impl TaskStatus {
     /// Every status, for exhaustive traversal by the state machine and tests.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Created,
         Self::Queued,
         Self::Running,
@@ -118,6 +123,7 @@ impl TaskStatus {
         Self::Failed,
         Self::Cancelled,
         Self::NeedsHumanCheck,
+        Self::WaitingChildren,
     ];
 
     /// Stable string form, used by error messages, events and persistence.
@@ -131,6 +137,7 @@ impl TaskStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::NeedsHumanCheck => "needs_human_check",
+            Self::WaitingChildren => "waiting_children",
         }
     }
 
@@ -142,6 +149,8 @@ impl TaskStatus {
     /// Whether this is the suspended state that waits for a human decision.
     ///
     /// A suspended status is not terminal, but the scheduler must not re-queue it on its own.
+    /// `WaitingChildren` is deliberately excluded: it waits for child Task terminal events, not
+    /// for a human, and it has no human-resume entry (spec §8.2).
     pub const fn is_suspended(self) -> bool {
         matches!(self, Self::NeedsHumanCheck)
     }

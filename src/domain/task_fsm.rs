@@ -7,7 +7,7 @@
 //! must go through [`TaskStateMachine::transition`], illegal transitions return
 //! [`TaskError::IllegalTransition`], and nothing else may assign the status directly.
 //!
-//! Two rules that are easy to get wrong:
+//! Rules that are easy to get wrong:
 //!
 //! - `Running -> Queued` is **not legal**. Going back to the queue is only possible through an
 //!   explicit decision path from `WaitingApproval` or `NeedsHumanCheck`.
@@ -17,6 +17,14 @@
 //! - `NeedsHumanCheck` is not terminal but has no direct edge to `Running`: when a human
 //!   decides to resume, the Task must first return to `Queued` and redo resource acquisition
 //!   and workspace validation (§8.3).
+//! - `WaitingChildren` (Phase 23, RFC 0006 §2.1) is entered only from `Running` and leaves only
+//!   to `Queued`, `Cancelled` or `NeedsHumanCheck`. There is no `WaitingChildren -> Completed`
+//!   edge (the suspended state cannot run a brain turn; completion happens in the woken Attempt
+//!   through `Running -> Completed`) and no `WaitingChildren -> Running` edge (waking goes
+//!   through `Queued` so the scheduler re-acquires the locks). This table cannot tell who
+//!   triggers `WaitingChildren -> Queued`; the rule that only child terminal events may take it
+//!   (no human-resume entry) is enforced by the storage layer, which refuses every
+//!   `WaitingChildren` edge on the generic transition path.
 
 use crate::contracts::errors::TaskError;
 use crate::contracts::models::TaskStatus;
@@ -24,7 +32,7 @@ use crate::contracts::models::TaskStatus;
 /// Every transition allowed by spec §8.2.
 ///
 /// Must stay consistent with [`is_allowed`]; the tests compare the two entry by entry.
-pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 14] = [
+pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 18] = [
     (TaskStatus::Created, TaskStatus::Queued),
     (TaskStatus::Created, TaskStatus::Cancelled),
     (TaskStatus::Queued, TaskStatus::Running),
@@ -39,6 +47,10 @@ pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 14] = [
     (TaskStatus::WaitingApproval, TaskStatus::Cancelled),
     (TaskStatus::NeedsHumanCheck, TaskStatus::Queued),
     (TaskStatus::NeedsHumanCheck, TaskStatus::Cancelled),
+    (TaskStatus::Running, TaskStatus::WaitingChildren),
+    (TaskStatus::WaitingChildren, TaskStatus::Queued),
+    (TaskStatus::WaitingChildren, TaskStatus::Cancelled),
+    (TaskStatus::WaitingChildren, TaskStatus::NeedsHumanCheck),
 ];
 
 /// Returns whether `from -> to` is a legal transition.
@@ -48,6 +60,7 @@ pub const LEGAL_TRANSITIONS: [(TaskStatus, TaskStatus); 14] = [
 pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
     use TaskStatus::{
         Cancelled, Completed, Created, Failed, NeedsHumanCheck, Queued, Running, WaitingApproval,
+        WaitingChildren,
     };
 
     matches!(
@@ -66,6 +79,10 @@ pub const fn is_allowed(from: TaskStatus, to: TaskStatus) -> bool {
             | (WaitingApproval, Cancelled)
             | (NeedsHumanCheck, Queued)
             | (NeedsHumanCheck, Cancelled)
+            | (Running, WaitingChildren)
+            | (WaitingChildren, Queued)
+            | (WaitingChildren, Cancelled)
+            | (WaitingChildren, NeedsHumanCheck)
     )
 }
 

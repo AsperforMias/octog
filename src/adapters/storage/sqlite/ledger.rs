@@ -96,6 +96,29 @@ async fn write_event(
     Ok(seq)
 }
 
+/// Whether any descendant of `task_id` (following `parent_task_id`, at any depth) is not in a
+/// terminal status. Lineage is immutable and a parent must exist before its child, so the walk
+/// is acyclic; `UNION` deduplicates regardless.
+async fn has_non_terminal_descendant(
+    tx: &mut sqlx::SqliteConnection,
+    task_id: &TaskId,
+) -> Result<bool, StorageError> {
+    let exists = sqlx::query_scalar::<_, i64>(
+        "WITH RECURSIVE descendants(id) AS ( \
+             SELECT id FROM tasks WHERE parent_task_id = ? \
+             UNION \
+             SELECT tasks.id FROM tasks JOIN descendants ON tasks.parent_task_id = descendants.id \
+         ) \
+         SELECT EXISTS(SELECT 1 FROM tasks JOIN descendants ON tasks.id = descendants.id \
+             WHERE tasks.status NOT IN ('completed', 'failed', 'cancelled'))",
+    )
+    .bind(task_id.as_str())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_row)?;
+    Ok(exists == 1)
+}
+
 async fn write_outbox(
     tx: &mut sqlx::SqliteConnection,
     event_id: Option<&str>,
@@ -178,6 +201,34 @@ impl TaskRepository for SqliteTaskLedger {
                 resource: format!(
                     "task {} transition from {}",
                     transition.task_id, transition.from
+                ),
+            });
+        }
+        // Every WaitingChildren edge must also maintain the wait/wake rows, the lock release and
+        // the cancel cascade (RFC 0006 §2.1). The generic path does none of that, so it refuses
+        // these edges outright; this is also what keeps `WaitingChildren -> Queued` free of any
+        // human-resume entry. Only the dedicated orchestration transactions may take them.
+        if stored_status == TaskStatus::WaitingChildren
+            || transition.to == TaskStatus::WaitingChildren
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "task {} cannot take the {} -> {} edge through the generic transition path",
+                    transition.task_id, stored_status, transition.to
+                ),
+            });
+        }
+        // A parent completes or is cancelled only after every descendant is terminal (RFC 0006
+        // D2, §2.4); otherwise a child would keep running without a live parent to collect it.
+        if matches!(transition.to, TaskStatus::Completed | TaskStatus::Cancelled)
+            && has_non_terminal_descendant(&mut tx, &transition.task_id).await?
+        {
+            tx.rollback().await.map_err(unavailable)?;
+            return Err(StorageError::PreconditionFailed {
+                reason: format!(
+                    "task {} has a non-terminal descendant and cannot move to {}",
+                    transition.task_id, transition.to
                 ),
             });
         }
