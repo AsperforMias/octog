@@ -392,7 +392,7 @@ mod tests {
                 .status
         };
         assert_eq!(
-            status(&[plugin.clone()]),
+            status(std::slice::from_ref(&plugin)),
             ReadinessStatus::NotReady(ReadinessReason::BinaryMissing)
         );
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
