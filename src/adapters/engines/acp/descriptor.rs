@@ -106,14 +106,15 @@ pub fn names_of(descriptor: &HarnessDescriptor) -> Vec<&str> {
     names
 }
 
-/// Resolves `name` against built-ins first, then against `plugins` in order.
+/// Resolves `name`: an exact descriptor id wins over any alias, built-ins win over plugins, and
+/// aliases are consulted only when no id matches.
 pub fn resolve(name: &str, plugins: &[HarnessDescriptor]) -> Resolution {
     let builtins = builtins();
-    if let Some(found) = builtins
-        .iter()
-        .chain(plugins.iter())
-        .find(|descriptor| names_of(descriptor).contains(&name))
-    {
+    let all = || builtins.iter().chain(plugins.iter());
+    if let Some(found) = all().find(|descriptor| descriptor.id == name) {
+        return Resolution::Resolved(found.clone());
+    }
+    if let Some(found) = all().find(|descriptor| names_of(descriptor).contains(&name)) {
         return Resolution::Resolved(found.clone());
     }
     if ALIASES.contains(&name) {
@@ -231,6 +232,24 @@ mod tests {
             resolve("acp:codex", &[]),
             Resolution::Resolved(d) if d.id == "acp:codex"
         ));
+    }
+
+    /// Review P2: an exact id wins over another plugin's alias of the same spelling, whatever
+    /// the list order.
+    #[test]
+    fn exact_id_wins_over_an_alias() {
+        let mut a = builtins().remove(0);
+        a.id = "acp:a".to_string();
+        a.aliases = vec!["acp:z".to_string()];
+        let mut z = a.clone();
+        z.id = "acp:z".to_string();
+        z.aliases = Vec::new();
+        for plugins in [vec![a.clone(), z.clone()], vec![z.clone(), a.clone()]] {
+            match resolve("acp:z", &plugins) {
+                Resolution::Resolved(d) => assert_eq!(d.id, "acp:z"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// RFC 0006 §1.4: the seven readiness keys exclude the brain's `claude-sdk`.

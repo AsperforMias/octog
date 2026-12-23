@@ -915,6 +915,15 @@ pub fn agent_defaults_from_toml(input: &str) -> Result<Vec<PathBuf>, ConfigError
                 "paths must not be empty",
             ));
         }
+        if list
+            .iter()
+            .any(|path| list.iter().filter(|other| *other == path).count() > 1)
+        {
+            return Err(agent_defaults_error(
+                "workspace_plugin_paths",
+                "duplicate path",
+            ));
+        }
         paths = Some(list.into_iter().map(PathBuf::from).collect());
     }
     Ok(paths.unwrap_or_default())
@@ -1889,6 +1898,10 @@ mod tests {
             ),
             (
                 "[agent_defaults]\nworkspace_plugin_paths = ['']\n",
+                "workspace_plugin_paths",
+            ),
+            (
+                "[agent_defaults]\nworkspace_plugin_paths = ['p', \"p\"]\n",
                 "workspace_plugin_paths",
             ),
             ("[agent_defaults]\nbroken\n", "entry"),

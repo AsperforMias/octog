@@ -72,22 +72,23 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
     // paths go first, then allowlist paths that are not already covered (the same path enabled
     // by both is one source, audited as the higher-priority one; B-06 e covers two *different*
     // paths with the same harness id).
-    for path in &discovery.cli_enabled {
-        sources.push(source(path, PluginEnablement::CliArgument));
-    }
-    for path in &discovery.allowlisted {
-        if !discovery.cli_enabled.contains(path) {
-            sources.push(source(path, PluginEnablement::AllowlistKey));
+    // Each list is de-duplicated in order, so a path named twice under one source is parsed once
+    // instead of being audited as a conflict with itself.
+    let mut explicit: Vec<PathBuf> = Vec::new();
+    for (paths, enabled_by) in [
+        (&discovery.cli_enabled, PluginEnablement::CliArgument),
+        (&discovery.allowlisted, PluginEnablement::AllowlistKey),
+    ] {
+        for path in paths {
+            if !explicit.contains(path) {
+                sources.push(source(path, enabled_by));
+                explicit.push(path.clone());
+            }
         }
     }
-    let explicit: Vec<&PathBuf> = discovery
-        .cli_enabled
-        .iter()
-        .chain(discovery.allowlisted.iter())
-        .collect();
     if let Some(dir) = &discovery.user_level_dir {
         for path in subdirectories(dir) {
-            if explicit.contains(&&path) {
+            if explicit.contains(&path) {
                 continue;
             }
             sources.push(source(&path, PluginEnablement::UserLevelDefault));
@@ -98,30 +99,58 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
 
     let mut load = PluginLoad::default();
     let mut owner: BTreeMap<String, (PluginEnablement, String)> = BTreeMap::new();
-    // Sources are already in priority order, so the first manifest claiming an id wins and every
-    // later one is audited as a conflict.
+    let builtin_names: Vec<String> = super::descriptor::builtins()
+        .iter()
+        .flat_map(super::descriptor::names_of)
+        .map(str::to_string)
+        .collect();
+    // Every name a loaded descriptor answers to (id, aliases and the built-in aliases of that id)
+    // maps to the source that owns it. Sources are in priority order, so the first manifest
+    // claiming a name wins; a later manifest claiming *any* owned name is quarantined, which
+    // also catches an alias colliding with another plugin's id or alias.
     for source in sources {
         let source_path = source.source_path.clone();
         let harness_id = manifest_id(&source_path).unwrap_or_else(|| "<unreadable>".to_string());
         match parse_manifest(&source_path) {
             Ok(descriptor) => {
-                if let Some((winner_by, winner_path)) = owner.get(&descriptor.id) {
+                let names = super::descriptor::names_of(&descriptor);
+                if let Some(name) = names
+                    .iter()
+                    .find(|name| builtin_names.iter().any(|builtin| builtin == *name))
+                {
+                    load.audit.push(PluginLoadAudit {
+                        source_path,
+                        harness_id: descriptor.id.clone(),
+                        enabled_by: source.enabled_by,
+                        result: PluginLoadResult::Quarantined,
+                        reason: format!("name `{name}` is owned by a built-in harness"),
+                    });
+                    continue;
+                }
+                let collision = names.iter().find_map(|name| {
+                    owner
+                        .get(*name)
+                        .map(|(winner_by, winner_path)| (*name, *winner_by, winner_path.clone()))
+                });
+                if let Some((name, winner_by, winner_path)) = collision {
                     load.audit.push(PluginLoadAudit {
                         source_path,
                         harness_id: descriptor.id.clone(),
                         enabled_by: source.enabled_by,
                         result: PluginLoadResult::Quarantined,
                         reason: format!(
-                            "harness id already loaded from `{winner_path}` ({})",
+                            "name `{name}` already loaded from `{winner_path}` ({})",
                             winner_by.as_str()
                         ),
                     });
                     continue;
                 }
-                owner.insert(
-                    descriptor.id.clone(),
-                    (source.enabled_by, source_path.clone()),
-                );
+                for name in &names {
+                    owner.insert(
+                        (*name).to_string(),
+                        (source.enabled_by, source_path.clone()),
+                    );
+                }
                 load.audit.push(PluginLoadAudit {
                     source_path,
                     harness_id: descriptor.id.clone(),

@@ -48,6 +48,85 @@ fn row<'a>(
         .unwrap_or_else(|| panic!("no audit row for {}", path.display()))
 }
 
+/// Review P2: an alias that collides with another plugin's id (or alias) is quarantined at load
+/// time, so `resolve` can never hand out the wrong launcher.
+#[test]
+fn alias_colliding_with_another_plugin_name_is_quarantined() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    write_plugin(
+        dir.path(),
+        "user/plugins",
+        "a-first",
+        "id: acp:a\ntransport: acp-stdio\ncommand: a\naliases: [\"acp:z\", \"shared\"]\n",
+    );
+    let z = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "b-second",
+        "id: acp:z\ntransport: acp-stdio\ncommand: z\n",
+    );
+    let dup = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "c-third",
+        "id: acp:dup\ntransport: acp-stdio\ncommand: d\naliases: [\"shared\"]\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let loaded = load(&discovery(Some(&user)));
+    // Directory order is deterministic (sorted), so `acp:a` claims `acp:z` first and `acp:z` is
+    // the loser on its own id; both outcomes are audited and no name is owned twice.
+    let ids: Vec<String> = loaded.descriptors.keys().cloned().collect();
+    assert_eq!(ids, vec!["acp:a".to_string()]);
+    assert_eq!(row(&loaded, &z).result, PluginLoadResult::Quarantined);
+    assert!(row(&loaded, &z).reason.contains("`acp:z`"));
+    assert_eq!(row(&loaded, &dup).result, PluginLoadResult::Quarantined);
+    assert!(row(&loaded, &dup).reason.contains("`shared`"));
+    assert_eq!(loaded.audit.len(), 3);
+}
+
+/// Review P2: a plugin may not shadow a built-in id or one of the RFC aliases owned by a built-in.
+#[test]
+fn plugin_shadowing_a_builtin_name_is_quarantined() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let by_id = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "x",
+        "id: acp:claude-code\ntransport: acp-stdio\ncommand: x\n",
+    );
+    let by_alias = write_plugin(
+        dir.path(),
+        "user/plugins",
+        "y",
+        "id: acp:y\ntransport: acp-stdio\ncommand: y\naliases: [\"codex-native\"]\n",
+    );
+    let user = dir.path().join("user/plugins");
+    let loaded = load(&discovery(Some(&user)));
+    assert!(loaded.list().is_empty());
+    assert!(row(&loaded, &by_id).reason.contains("built-in"));
+    assert!(row(&loaded, &by_alias).reason.contains("`codex-native`"));
+}
+
+/// Review P2: the same path named twice under one source is parsed once, not audited as a
+/// self-conflict.
+#[test]
+fn duplicate_paths_under_one_source_are_parsed_once() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let ws = write_plugin(
+        dir.path(),
+        "agent/.octog/plugins",
+        "pi",
+        "id: acp:pi\ntransport: acp-stdio\ncommand: pi\n",
+    );
+    let mut discovery = discovery(None);
+    discovery.allowlisted.push(ws.clone());
+    discovery.allowlisted.push(ws.clone());
+    let loaded = load(&discovery);
+    assert_eq!(loaded.list().len(), 1);
+    assert_eq!(loaded.audit.len(), 1);
+    assert_eq!(row(&loaded, &ws).result, PluginLoadResult::Loaded);
+}
+
 /// (a) + (b): a good user-level plugin is loaded; a bad one next to it is quarantined and the
 /// good one is unaffected.
 #[test]
