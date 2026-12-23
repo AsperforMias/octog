@@ -98,25 +98,73 @@ async fn write_event(
 
 /// Whether any descendant of `task_id` (following `parent_task_id`, at any depth) is not in a
 /// terminal status. Lineage is immutable and a parent must exist before its child, so the walk
-/// is acyclic; `UNION` deduplicates regardless.
+/// is acyclic; `UNION` deduplicates regardless. The status travels with each visited row, so a
+/// malformed descendant (for example a NULL identity) still counts as non-terminal.
 async fn has_non_terminal_descendant(
     tx: &mut sqlx::SqliteConnection,
     task_id: &TaskId,
 ) -> Result<bool, StorageError> {
     let exists = sqlx::query_scalar::<_, i64>(
-        "WITH RECURSIVE descendants(id) AS ( \
-             SELECT id FROM tasks WHERE parent_task_id = ? \
+        "WITH RECURSIVE descendants(id, status) AS ( \
+             SELECT id, status FROM tasks WHERE parent_task_id = ? \
              UNION \
-             SELECT tasks.id FROM tasks JOIN descendants ON tasks.parent_task_id = descendants.id \
+             SELECT tasks.id, tasks.status FROM tasks \
+             JOIN descendants ON tasks.parent_task_id = descendants.id \
          ) \
-         SELECT EXISTS(SELECT 1 FROM tasks JOIN descendants ON tasks.id = descendants.id \
-             WHERE tasks.status NOT IN ('completed', 'failed', 'cancelled'))",
+         SELECT EXISTS(SELECT 1 FROM descendants \
+             WHERE status IS NULL OR status NOT IN ('completed', 'failed', 'cancelled'))",
     )
     .bind(task_id.as_str())
     .fetch_one(&mut *tx)
     .await
     .map_err(map_row)?;
     Ok(exists == 1)
+}
+
+/// Orchestration preconditions shared by every storage path that moves a Task to `to` outside
+/// the dedicated orchestration transactions. Returns the refusal reason, if any.
+///
+/// - Every `WaitingChildren` edge must also maintain the wait/wake rows, the lock release and the
+///   cancel cascade (RFC 0006 §2.1), so none may be taken here; this is also what keeps
+///   `WaitingChildren -> Queued` free of any human-resume entry.
+/// - A child Task reaches a terminal status only through the orchestration transactions, which
+///   also write the parent inbox notice and, for cancellation, require worker-stop evidence
+///   (C-09, C-18).
+/// - A parent completes or is cancelled only after every descendant is terminal (RFC 0006 D2,
+///   §2.4); otherwise a child would keep running without a live parent to collect it.
+pub(super) async fn orchestration_refusal(
+    tx: &mut sqlx::SqliteConnection,
+    task_id: &TaskId,
+    from: TaskStatus,
+    to: TaskStatus,
+) -> Result<Option<String>, StorageError> {
+    if from == TaskStatus::WaitingChildren || to == TaskStatus::WaitingChildren {
+        return Ok(Some(format!(
+            "task {task_id} cannot take the {from} -> {to} edge outside the orchestration transactions"
+        )));
+    }
+    if to.is_terminal() {
+        let is_child = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ? AND parent_task_id IS NOT NULL)",
+        )
+        .bind(task_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_row)?;
+        if is_child == 1 {
+            return Ok(Some(format!(
+                "child task {task_id} cannot move to {to} outside the orchestration transactions"
+            )));
+        }
+    }
+    if matches!(to, TaskStatus::Completed | TaskStatus::Cancelled)
+        && has_non_terminal_descendant(tx, task_id).await?
+    {
+        return Ok(Some(format!(
+            "task {task_id} has a non-terminal descendant and cannot move to {to}"
+        )));
+    }
+    Ok(None)
 }
 
 async fn write_outbox(
@@ -204,33 +252,12 @@ impl TaskRepository for SqliteTaskLedger {
                 ),
             });
         }
-        // Every WaitingChildren edge must also maintain the wait/wake rows, the lock release and
-        // the cancel cascade (RFC 0006 §2.1). The generic path does none of that, so it refuses
-        // these edges outright; this is also what keeps `WaitingChildren -> Queued` free of any
-        // human-resume entry. Only the dedicated orchestration transactions may take them.
-        if stored_status == TaskStatus::WaitingChildren
-            || transition.to == TaskStatus::WaitingChildren
+        if let Some(reason) =
+            orchestration_refusal(&mut tx, &transition.task_id, stored_status, transition.to)
+                .await?
         {
             tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::PreconditionFailed {
-                reason: format!(
-                    "task {} cannot take the {} -> {} edge through the generic transition path",
-                    transition.task_id, stored_status, transition.to
-                ),
-            });
-        }
-        // A parent completes or is cancelled only after every descendant is terminal (RFC 0006
-        // D2, §2.4); otherwise a child would keep running without a live parent to collect it.
-        if matches!(transition.to, TaskStatus::Completed | TaskStatus::Cancelled)
-            && has_non_terminal_descendant(&mut tx, &transition.task_id).await?
-        {
-            tx.rollback().await.map_err(unavailable)?;
-            return Err(StorageError::PreconditionFailed {
-                reason: format!(
-                    "task {} has a non-terminal descendant and cannot move to {}",
-                    transition.task_id, transition.to
-                ),
-            });
+            return Err(StorageError::PreconditionFailed { reason });
         }
         if transition.to != TaskStatus::NeedsHumanCheck {
             let unreviewed = sqlx::query_scalar::<_, i64>(
@@ -330,6 +357,13 @@ impl TaskRepository for SqliteTaskLedger {
     }
 
     async fn create(&self, task: CreateTaskRequest) -> Result<TaskRecord, StorageError> {
+        // A waiting parent needs live descendants, an ended Attempt and an open wait row; a bare
+        // insert has none of them (RFC 0006 §2.1).
+        if task.status == TaskStatus::WaitingChildren {
+            return Err(StorageError::PreconditionFailed {
+                reason: format!("task {} cannot be created in {}", task.task_id, task.status),
+            });
+        }
         let mut tx = begin_immediate(&self.pool).await?;
         let created_at_millis = i64::try_from(task.created_at_millis).map_err(|_| {
             StorageError::PreconditionFailed {

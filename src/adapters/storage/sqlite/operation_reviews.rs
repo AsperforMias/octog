@@ -15,6 +15,7 @@ use crate::contracts::models::{OperationReviewOutcome, OperationReviewStatus, Ta
 use crate::contracts::ports::{OperationReviewRepository, OperationReviewRequest};
 use crate::domain::task_fsm::is_allowed;
 
+use super::ledger::orchestration_refusal;
 use super::{begin_immediate, busy_as_conflict};
 
 fn rejected(reason: String) -> StorageError {
@@ -120,6 +121,15 @@ impl OperationReviewRepository for SqliteOperationReviewRepository {
                 actual_task_status.as_str(),
                 task_status.as_str()
             )));
+        }
+        // The same orchestration preconditions as the generic transition path: closing a parent
+        // with live descendants, or a child outside the orchestration transactions, would
+        // reclaim locks and tickets that a still-running worker may depend on.
+        if let Some(reason) =
+            orchestration_refusal(&mut tx, &task_id, actual_task_status, task_status).await?
+        {
+            tx.rollback().await.map_err(busy_as_conflict)?;
+            return Err(rejected(reason));
         }
 
         let reviewed = sqlx::query(

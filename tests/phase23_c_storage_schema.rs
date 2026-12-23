@@ -4,13 +4,15 @@
 //! P23-C step C-2 storage coverage on a temporary SQLite database (Issue #11).
 //!
 //! - Row C-01 at the database layer: the unique child slot is `(parent_task_id, title)`, `agent`
-//!   is not part of the key, top-level Tasks never collide with each other, and lineage survives
-//!   a reopen.
-//! - The generic transition path refuses every `WaitingChildren` edge (no human-resume entry,
-//!   no bypass of the wait/wake rows), and a parent cannot complete or be cancelled while a
-//!   descendant is non-terminal.
-//! - The orchestration tables enforce their storage-level invariants (wake key, inbox key,
-//!   quota cap, dispatch handle, standing authorization, `ask_timeout` deadline).
+//!   is not part of the key, top-level Tasks never collide with each other, lineage is a valid
+//!   forest that cannot be rewritten, and it survives a reopen.
+//! - Storage paths outside the orchestration transactions refuse every `WaitingChildren` edge
+//!   and every terminal status of a child Task, and a parent cannot complete or be cancelled
+//!   while a descendant is non-terminal; generic creation cannot start in `WaitingChildren`.
+//! - The orchestration tables enforce their storage-level invariants: ownership between rows,
+//!   the wake key and watermark, the inbox key, the quota cap, a complete write-once worker
+//!   handle, standing authorization and the `ask_timeout` deadline.
+//! - Migration 0016 upgrades a populated version-15 database without losing rows.
 //!
 //! These are schema and guard tests only. The orchestration behaviour rows (C-02, C-03, C-05,
 //! C-07, C-12, C-20, C-21, ...) are proven by later P23-C steps, not by this file.
@@ -19,11 +21,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use octog::adapters::storage::sqlite::ledger::SqliteTaskLedger;
+use octog::adapters::storage::sqlite::operation_reviews::SqliteOperationReviewRepository;
 use octog::adapters::storage::sqlite::{migration_delta_after_second_run, open};
 use octog::contracts::errors::{StorageError, TaskError};
-use octog::contracts::models::{TaskId, TaskStatus};
-use octog::contracts::ports::{CreateTaskRequest, TaskRepository, TaskTransition};
+use octog::contracts::models::{
+    OperationId, OperationReviewEvidenceType, OperationReviewId, OperationReviewOutcome, TaskId,
+    TaskStatus,
+};
+use octog::contracts::ports::{
+    CreateTaskRequest, OperationReviewRepository, OperationReviewRequest, TaskRepository,
+    TaskTransition,
+};
 use octog::runtime::task_manager::TaskManager;
+use sha2::{Digest, Sha384};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
@@ -59,6 +69,8 @@ async fn insert_top_level(pool: &SqlitePool, id: &str, status: &str) {
         .expect("insert top-level task");
 }
 
+/// Inserts a child the way the dispatch transaction will: one `BEGIN IMMEDIATE`, the parent's
+/// root, and a causal number drawn from the parent's counter.
 async fn insert_child(
     pool: &SqlitePool,
     id: &str,
@@ -105,6 +117,18 @@ fn is_check_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(database) if database.is_check_violation())
 }
 
+fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(database) if database.is_foreign_key_violation())
+}
+
+fn is_not_null_violation(error: &sqlx::Error) -> bool {
+    error.to_string().contains("NOT NULL constraint failed")
+}
+
+fn raised(error: &sqlx::Error, message: &str) -> bool {
+    error.to_string().contains(message)
+}
+
 async fn status_of(pool: &SqlitePool, id: &str) -> String {
     sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?")
         .bind(id)
@@ -113,20 +137,39 @@ async fn status_of(pool: &SqlitePool, id: &str) -> String {
         .expect("task status")
 }
 
-async fn seed_attempt(pool: &SqlitePool, task: &str, attempt: &str) {
-    sqlx::query("INSERT OR IGNORE INTO sessions (id, created_at) VALUES ('session', 1)")
+/// Seeds an Attempt with its own Session, as the dispatch transaction will (no shared Session).
+async fn seed_attempt(pool: &SqlitePool, task: &str, attempt: &str, fencing_token: Option<i64>) {
+    let session = format!("session-{attempt}");
+    sqlx::query("INSERT INTO sessions (id, created_at) VALUES (?, 1)")
+        .bind(&session)
         .execute(pool)
         .await
         .expect("seed session");
     sqlx::query(
-        "INSERT INTO attempts (id, task_id, session_id, reason, started_at)
-         VALUES (?, ?, 'session', 'initial', 1)",
+        "INSERT INTO attempts (id, task_id, session_id, reason, started_at, fencing_token)
+         VALUES (?, ?, ?, 'initial', 1, ?)",
     )
     .bind(attempt)
     .bind(task)
+    .bind(&session)
+    .bind(fencing_token)
     .execute(pool)
     .await
     .expect("seed attempt");
+}
+
+async fn seed_operation(pool: &SqlitePool, id: &str, task: &str, attempt: &str, tool: &str) {
+    sqlx::query(
+        "INSERT INTO operations (id, task_id, attempt_id, status, args_hash, created_at, tool_name)
+         VALUES (?, ?, ?, 'Executing', 'hash', 1, ?)",
+    )
+    .bind(id)
+    .bind(task)
+    .bind(attempt)
+    .bind(tool)
+    .execute(pool)
+    .await
+    .expect("seed operation");
 }
 
 fn transition(task: &str, from: TaskStatus, to: TaskStatus) -> TaskTransition {
@@ -150,15 +193,23 @@ async fn column_names(pool: &SqlitePool, table: &str) -> Vec<String> {
         .expect("table columns")
 }
 
+async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(pool)
+        .await
+        .expect("count query")
+}
+
 #[tokio::test]
 async fn migration_adds_the_orchestration_schema_once() {
     let (pool, _temp) = pool().await;
 
-    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
-        .fetch_one(&pool)
-        .await
-        .expect("migration version");
-    assert_eq!(version, 16);
+    let applied: Vec<(String, bool)> =
+        sqlx::query_as("SELECT description, success FROM _sqlx_migrations WHERE version = 16")
+            .fetch_all(&pool)
+            .await
+            .expect("migration 16 history");
+    assert_eq!(applied, [("subtask orchestration".to_string(), true)]);
 
     for table in [
         "child_waits",
@@ -175,7 +226,7 @@ async fn migration_adds_the_orchestration_schema_once() {
         .expect("table lookup");
         assert_eq!(exists, 1, "missing table {table}");
     }
-    let expectations: [(&str, &[&str]); 5] = [
+    let expectations: [(&str, &[&str]); 4] = [
         (
             "tasks",
             &[
@@ -196,10 +247,10 @@ async fn migration_adds_the_orchestration_schema_once() {
                 "parent_seq",
                 "consumed_seq",
                 "consumed_attempt_id",
+                "handled_at",
             ],
         ),
         ("approvals", &["ask_deadline_at"]),
-        ("sandbox_tickets", &["standing_authorization_id"]),
     ];
     for (table, columns) in expectations {
         let present = column_names(&pool, table).await;
@@ -213,6 +264,196 @@ async fn migration_adds_the_orchestration_schema_once() {
 }
 
 #[tokio::test]
+async fn populated_version_15_database_upgrades_without_losing_rows() {
+    const RELEASED: [(i64, &str, &str); 15] = [
+        (1, "initial", include_str!("../migrations/0001_initial.sql")),
+        (
+            2,
+            "ledger bindings",
+            include_str!("../migrations/0002_ledger_bindings.sql"),
+        ),
+        (
+            3,
+            "attempt ledger",
+            include_str!("../migrations/0003_attempt_ledger.sql"),
+        ),
+        (
+            4,
+            "memory fts",
+            include_str!("../migrations/0004_memory_fts.sql"),
+        ),
+        (
+            5,
+            "task created at",
+            include_str!("../migrations/0005_task_created_at.sql"),
+        ),
+        (
+            6,
+            "operation reviews",
+            include_str!("../migrations/0006_operation_reviews.sql"),
+        ),
+        (
+            7,
+            "retention orchestration",
+            include_str!("../migrations/0007_retention_orchestration.sql"),
+        ),
+        (
+            8,
+            "retention audit cursor tokens",
+            include_str!("../migrations/0008_retention_audit_cursor_tokens.sql"),
+        ),
+        (
+            9,
+            "sandbox ticket binding",
+            include_str!("../migrations/0009_sandbox_ticket_binding.sql"),
+        ),
+        (
+            10,
+            "signal ingestion",
+            include_str!("../migrations/0010_signal_ingestion.sql"),
+        ),
+        (
+            11,
+            "notice ledger",
+            include_str!("../migrations/0011_notice_ledger.sql"),
+        ),
+        (
+            12,
+            "notice ledger audit",
+            include_str!("../migrations/0012_notice_ledger_audit.sql"),
+        ),
+        (
+            13,
+            "evolution ledger",
+            include_str!("../migrations/0013_evolution_ledger.sql"),
+        ),
+        (
+            14,
+            "domain terminology",
+            include_str!("../migrations/0014_domain_terminology.sql"),
+        ),
+        (
+            15,
+            "tool operation identity",
+            include_str!("../migrations/0015_tool_operation_identity.sql"),
+        ),
+    ];
+    let temp = TempDir::new().expect("temporary directory");
+    let pool = open(&temp.path().join("octog.db"))
+        .await
+        .expect("open version-15 database");
+    sqlx::query(
+        "CREATE TABLE _sqlx_migrations (
+            version BIGINT PRIMARY KEY,
+            description TEXT NOT NULL,
+            installed_on TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            success BOOLEAN NOT NULL,
+            checksum BLOB NOT NULL,
+            execution_time BIGINT NOT NULL
+        )",
+    )
+    .execute(&pool)
+    .await
+    .expect("migration history table");
+    for (version, description, source) in RELEASED {
+        sqlx::raw_sql(source)
+            .execute(&pool)
+            .await
+            .expect("released migration");
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations
+                (version, description, success, checksum, execution_time)
+             VALUES (?, ?, TRUE, ?, 0)",
+        )
+        .bind(version)
+        .bind(description)
+        .bind(Sha384::digest(source.as_bytes()).to_vec())
+        .execute(&pool)
+        .await
+        .expect("released migration history");
+    }
+    sqlx::raw_sql(
+        "INSERT INTO sessions (id, created_at) VALUES ('session', 1);
+         INSERT INTO tasks (id, status, updated_at, created_at)
+             VALUES ('legacy', 'waiting_approval', 5, 1), ('other', 'completed', 6, 2);
+         INSERT INTO attempts (id, task_id, session_id, reason, started_at)
+             VALUES ('attempt', 'legacy', 'session', 'initial', 3);
+         INSERT INTO operations (id, task_id, attempt_id, status, args_hash, created_at,
+                                 tool_name, session_id)
+             VALUES ('op', 'legacy', 'attempt', 'Unknown', 'hash', 4, 'fs_write', 'session');
+         INSERT INTO approvals (id, task_id, attempt_id, status, worktree_head, snapshot_hash,
+                                created_at)
+             VALUES ('approval', 'legacy', 'attempt', 'pending', 'head', 'snap', 4);
+         INSERT INTO sandbox_tickets (id, approval_id, attempt_id, expires_at, task_id)
+             VALUES ('ticket', 'approval', 'attempt', 9, 'legacy');
+         INSERT INTO outbox (event_id, topic, payload, created_at)
+             VALUES ('event', 'task.lifecycle', '{}', 5);",
+    )
+    .execute(&pool)
+    .await
+    .expect("populate version-15 rows");
+
+    assert_eq!(
+        migration_delta_after_second_run(&pool)
+            .await
+            .expect("upgrade to migration 16"),
+        0
+    );
+
+    let tasks: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, status, created_at, causal_seq,
+                parent_task_id IS NULL AND root_task_id IS NULL AND agent IS NULL
+                AND title IS NULL AND lineage_seq IS NULL
+         FROM tasks ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("upgraded tasks");
+    assert_eq!(
+        tasks,
+        [
+            (
+                "legacy".to_string(),
+                "waiting_approval".to_string(),
+                1,
+                0,
+                1
+            ),
+            ("other".to_string(), "completed".to_string(), 2, 0, 1),
+        ]
+    );
+    let legacy_rows = (
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM attempts WHERE fencing_token IS NULL",
+        )
+        .await,
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM operations WHERE status = 'Unknown'",
+        )
+        .await,
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM approvals WHERE ask_deadline_at IS NULL",
+        )
+        .await,
+        count(&pool, "SELECT COUNT(*) FROM sandbox_tickets").await,
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM outbox WHERE parent_task_id IS NULL AND handled_at IS NULL",
+        )
+        .await,
+    );
+    assert_eq!(legacy_rows, (1, 1, 1, 1, 1));
+    let foreign_key_violations = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .expect("foreign key check");
+    assert!(foreign_key_violations.is_empty());
+}
+
+#[tokio::test]
 async fn c01_unique_slot_is_parent_and_title_not_agent() {
     let (pool, _temp) = pool().await;
     insert_top_level(&pool, "parent-a", "running").await;
@@ -222,17 +463,23 @@ async fn c01_unique_slot_is_parent_and_title_not_agent() {
         .await
         .expect("first dispatch creates the child");
 
-    // Same (agent, title) again: a follow-up is a new Attempt of child-1, never a second row.
+    // Same (agent, title) again: a follow-up never creates a second row for the slot.
     let same_slot = insert_child(&pool, "child-2", "parent-a", "codex", "fix-bug", "queued")
         .await
         .expect_err("same slot must not create a second child");
-    assert!(is_unique_violation(&same_slot), "{same_slot}");
+    assert!(
+        raised(&same_slot, "child slot is already taken"),
+        "{same_slot}"
+    );
 
     // Same title under the same parent with another agent: a slot conflict, not a second child.
     let other_agent = insert_child(&pool, "child-3", "parent-a", "claude", "fix-bug", "queued")
         .await
         .expect_err("agent is not part of the slot key");
-    assert!(is_unique_violation(&other_agent), "{other_agent}");
+    assert!(
+        raised(&other_agent, "child slot is already taken"),
+        "{other_agent}"
+    );
 
     // Same title under a different parent: an independent child.
     insert_child(&pool, "child-4", "parent-b", "codex", "fix-bug", "queued")
@@ -277,6 +524,25 @@ async fn c01_unique_slot_is_parent_and_title_not_agent() {
             ),
         ]
     );
+}
+
+#[tokio::test]
+async fn c01_unique_index_backs_the_slot_trigger() {
+    let (pool, _temp) = pool().await;
+    let unique: i64 = sqlx::query_scalar(
+        "SELECT \"unique\" FROM pragma_index_list('tasks') WHERE name = 'idx_tasks_child_slot'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("slot index");
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_index_info('idx_tasks_child_slot') ORDER BY seqno",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("slot index columns");
+    assert_eq!(unique, 1);
+    assert_eq!(columns, ["parent_task_id", "title"]);
 }
 
 #[tokio::test]
@@ -352,26 +618,88 @@ async fn c01_lineage_columns_are_all_or_nothing() {
         "INSERT INTO tasks
             (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
          VALUES ('t4', 'queued', 1, 't4', 't4', 'codex', 'x', 1)",
+        // A child without an identity.
+        "INSERT INTO tasks
+            (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
+         VALUES (NULL, 'queued', 1, 'parent', 'parent', 'codex', 'x', 1)",
     ];
     for sql in partial_rows {
         let error = sqlx::query(sql)
             .execute(&pool)
             .await
             .expect_err("partial lineage must be rejected");
-        assert!(is_check_violation(&error), "{sql}: {error}");
+        // Rows with a parent may be caught by the insert trigger before the CHECK runs.
+        assert!(
+            is_check_violation(&error)
+                || raised(&error, "child root must be the root of its parent")
+                || raised(&error, "task parent must exist before its child"),
+            "{sql}: {error}"
+        );
     }
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM tasks").await, 1);
+}
 
-    let unknown_parent = sqlx::query(
-        "INSERT INTO tasks
-            (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
-         VALUES ('t5', 'queued', 1, 'missing', 'missing', 'codex', 'x', 1)",
-    )
-    .execute(&pool)
-    .await
-    .expect_err("a parent must exist");
-    assert!(
-        matches!(&unknown_parent, sqlx::Error::Database(database) if database.is_foreign_key_violation()),
-        "{unknown_parent}"
+#[tokio::test]
+async fn c01_lineage_must_form_a_forest_under_existing_parents() {
+    let (pool, _temp) = pool().await;
+    insert_top_level(&pool, "root", "running").await;
+    insert_top_level(&pool, "unrelated", "running").await;
+    insert_child(&pool, "child", "root", "codex", "implement", "running")
+        .await
+        .expect("child");
+
+    let cases = [
+        (
+            "an unknown parent",
+            "INSERT INTO tasks
+                (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
+             VALUES ('t1', 'queued', 1, 'missing', 'missing', 'codex', 'x', 1)",
+            "task parent must exist before its child",
+        ),
+        (
+            "an unrelated root",
+            "INSERT INTO tasks
+                (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
+             VALUES ('t2', 'queued', 1, 'child', 'unrelated', 'codex', 'x', 1)",
+            "child root must be the root of its parent",
+        ),
+        (
+            "itself as root",
+            "INSERT INTO tasks
+                (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
+             VALUES ('t3', 'queued', 1, 'root', 't3', 'codex', 'x', 1)",
+            "child root must be the root of its parent",
+        ),
+        (
+            "the parent instead of the root",
+            "INSERT INTO tasks
+                (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
+             VALUES ('t4', 'queued', 1, 'child', 'child', 'codex', 'x', 1)",
+            "child root must be the root of its parent",
+        ),
+        (
+            "a two-task cycle in one statement",
+            "INSERT INTO tasks
+                (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
+             VALUES ('c1', 'queued', 1, 'c2', 'c2', 'codex', 'x', 1),
+                    ('c2', 'queued', 1, 'c1', 'c1', 'codex', 'y', 1)",
+            "task parent must exist before its child",
+        ),
+    ];
+    for (case, sql, message) in cases {
+        let error = sqlx::query(sql)
+            .execute(&pool)
+            .await
+            .expect_err("malformed lineage must be rejected");
+        assert!(raised(&error, message), "{case}: {error}");
+    }
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM tasks WHERE parent_task_id IS NOT NULL"
+        )
+        .await,
+        1
     );
 }
 
@@ -399,15 +727,53 @@ async fn c01_lineage_is_immutable_once_written() {
             .await
             .expect_err("lineage must not change");
         assert!(
-            error.to_string().contains("task lineage is immutable"),
+            raised(&error, "task lineage is immutable"),
             "{sql}: {error}"
         );
     }
+    // Replacing the row would swap lineage without firing an update trigger; such an insert is
+    // either refused or skipped, and the stored lineage is untouched either way.
+    for sql in [
+        "INSERT OR REPLACE INTO tasks
+            (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
+         VALUES ('child', 'queued', 1, 'other', 'other', 'codex', 'fix-bug', 1)",
+        "INSERT OR REPLACE INTO tasks (id, status, updated_at) VALUES ('child', 'queued', 1)",
+        "INSERT INTO tasks (id, status, updated_at) VALUES ('child', 'completed', 1)",
+    ] {
+        let _ = sqlx::query(sql).execute(&pool).await;
+    }
+    let replace_slot = sqlx::query(
+        "INSERT OR REPLACE INTO tasks
+            (id, status, updated_at, parent_task_id, root_task_id, agent, title, lineage_seq)
+         VALUES ('usurper', 'queued', 1, 'parent', 'parent', 'claude', 'fix-bug', 2)",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("replacement cannot take over an existing slot");
+    assert!(
+        raised(&replace_slot, "child slot is already taken"),
+        "{replace_slot}"
+    );
 
     sqlx::query("UPDATE tasks SET status = 'running', updated_at = 2 WHERE id = 'child'")
         .execute(&pool)
         .await
         .expect("status updates are unaffected");
+    let child: (String, String, String, String) = sqlx::query_as(
+        "SELECT parent_task_id, root_task_id, title, status FROM tasks WHERE id = 'child'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("child");
+    assert_eq!(
+        child,
+        (
+            "parent".to_string(),
+            "parent".to_string(),
+            "fix-bug".to_string(),
+            "running".to_string()
+        )
+    );
 }
 
 #[tokio::test]
@@ -441,21 +807,40 @@ async fn c01_schema_and_lineage_survive_reopen() {
             1
         )
     );
-    let causal_seq: i64 = sqlx::query_scalar("SELECT causal_seq FROM tasks WHERE id = 'parent'")
-        .fetch_one(&pool)
-        .await
-        .expect("parent counter after reopen");
-    assert_eq!(causal_seq, 1);
+    assert_eq!(
+        count(&pool, "SELECT causal_seq FROM tasks WHERE id = 'parent'").await,
+        1
+    );
 
     let error = insert_child(&pool, "again", "parent", "claude", "fix-bug", "queued")
         .await
         .expect_err("the slot is still enforced after reopen");
-    assert!(is_unique_violation(&error), "{error}");
+    assert!(raised(&error, "child slot is already taken"), "{error}");
     let error = sqlx::query("UPDATE tasks SET title = 'renamed' WHERE id = 'child'")
         .execute(&pool)
         .await
         .expect_err("the immutability trigger is still installed after reopen");
-    assert!(error.to_string().contains("task lineage is immutable"));
+    assert!(raised(&error, "task lineage is immutable"));
+}
+
+#[tokio::test]
+async fn generic_creation_cannot_start_in_waiting_children() {
+    let (pool, _temp) = pool().await;
+    let ledger = SqliteTaskLedger::new(pool.clone());
+
+    let error = ledger
+        .create(CreateTaskRequest {
+            task_id: TaskId::new("parked"),
+            status: waiting_children(),
+            created_at_millis: 1,
+        })
+        .await
+        .expect_err("a waiting parent cannot be created directly");
+    assert!(
+        matches!(error, StorageError::PreconditionFailed { .. }),
+        "{error:?}"
+    );
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM tasks").await, 0);
 }
 
 #[tokio::test]
@@ -493,15 +878,14 @@ async fn generic_transition_path_refuses_every_waiting_children_edge() {
         assert_eq!(status_of(&pool, "waiting").await, "waiting_children");
     }
 
-    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_events")
-        .fetch_one(&pool)
-        .await
-        .expect("events");
-    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
-        .fetch_one(&pool)
-        .await
-        .expect("outbox");
-    assert_eq!((events, outbox), (0, 0), "a refused edge writes nothing");
+    assert_eq!(
+        (
+            count(&pool, "SELECT COUNT(*) FROM task_events").await,
+            count(&pool, "SELECT COUNT(*) FROM outbox").await
+        ),
+        (0, 0),
+        "a refused edge writes nothing"
+    );
 }
 
 #[tokio::test]
@@ -516,6 +900,49 @@ async fn task_api_cancel_cannot_cancel_a_waiting_parent_without_the_cascade() {
         .expect_err("the Task API cancel path does not cascade to descendants");
     assert!(matches!(error, TaskError::Storage(_)), "{error:?}");
     assert_eq!(status_of(&pool, "waiting").await, "waiting_children");
+}
+
+#[tokio::test]
+async fn generic_path_cannot_end_a_child_task() {
+    let (pool, _temp) = pool().await;
+    let ledger = SqliteTaskLedger::new(pool.clone());
+    let manager = TaskManager::new(Arc::new(SqliteTaskLedger::new(pool.clone())));
+    insert_top_level(&pool, "parent", "running").await;
+    insert_child(&pool, "child", "parent", "codex", "implement", "running")
+        .await
+        .expect("child");
+
+    // Completion and failure would skip the parent notice; cancellation would also skip the
+    // worker-stop evidence.
+    for to in [
+        TaskStatus::Completed,
+        TaskStatus::Failed,
+        TaskStatus::Cancelled,
+    ] {
+        let error = ledger
+            .commit_transition(transition("child", TaskStatus::Running, to))
+            .await
+            .expect_err("a child ends only through the orchestration transactions");
+        assert!(
+            matches!(error, StorageError::PreconditionFailed { .. }),
+            "running -> {to}: {error:?}"
+        );
+    }
+    let error = manager
+        .cancel(&TaskId::new("child"), 2)
+        .await
+        .expect_err("the Task API cancel path cannot end a child");
+    assert!(matches!(error, TaskError::Storage(_)), "{error:?}");
+    assert_eq!(status_of(&pool, "child").await, "running");
+
+    ledger
+        .commit_transition(transition(
+            "child",
+            TaskStatus::Running,
+            TaskStatus::NeedsHumanCheck,
+        ))
+        .await
+        .expect("a non-terminal suspension of a child is unaffected");
 }
 
 #[tokio::test]
@@ -559,14 +986,103 @@ async fn parent_cannot_complete_or_cancel_while_a_descendant_is_live() {
 }
 
 #[tokio::test]
-async fn wait_resolution_key_admits_one_resolution_per_parent_attempt() {
+async fn operation_review_cannot_close_a_parent_with_a_live_descendant() {
+    let (pool, _temp) = pool().await;
+    insert_top_level(&pool, "parent", "needs_human_check").await;
+    insert_child(&pool, "child", "parent", "codex", "implement", "running")
+        .await
+        .expect("child");
+    seed_attempt(&pool, "parent", "parent-attempt", None).await;
+    sqlx::query(
+        "INSERT INTO operations (id, task_id, attempt_id, status, args_hash, created_at, tool_name)
+         VALUES ('op', 'parent', 'parent-attempt', 'Unknown', 'hash', 1, 'sys_session_send')",
+    )
+    .execute(&pool)
+    .await
+    .expect("unknown operation");
+    let repository = SqliteOperationReviewRepository::new(pool.clone());
+
+    let error = repository
+        .submit(OperationReviewRequest {
+            review_id: OperationReviewId::new("review"),
+            operation_id: OperationId::new("op"),
+            task_id: TaskId::new("parent"),
+            reviewer: "operator".to_string(),
+            reviewed_at_millis: 2,
+            outcome: OperationReviewOutcome::ManuallyClosed,
+            evidence_type: OperationReviewEvidenceType::HumanVoucher,
+            evidence_ref: "voucher".to_string(),
+        })
+        .await
+        .expect_err("closing the parent would reclaim resources of a live child");
+    assert!(
+        matches!(error, StorageError::OperationReviewRejected { .. }),
+        "{error:?}"
+    );
+    assert_eq!(status_of(&pool, "parent").await, "needs_human_check");
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM operation_reviews").await,
+        0
+    );
+    let review_status: String =
+        sqlx::query_scalar("SELECT review_status FROM operations WHERE id = 'op'")
+            .fetch_one(&pool)
+            .await
+            .expect("operation");
+    assert_eq!(review_status, "Unreviewed");
+}
+
+#[tokio::test]
+async fn new_primary_keys_reject_null() {
+    let (pool, _temp) = pool().await;
+    insert_top_level(&pool, "task", "running").await;
+    seed_attempt(&pool, "task", "attempt", Some(1)).await;
+
+    for sql in [
+        "INSERT INTO dispatch_quotas
+            (parent_attempt_id, parent_task_id, max_dispatches, used, updated_at)
+         VALUES (NULL, 'task', 6, 0, 1)",
+        "INSERT INTO standing_authorizations
+            (authorization_id, principal, subject_id, purpose, tool_scope, source_ref, task_id,
+             attempt_id, issued_at, expires_at)
+         VALUES (NULL, 'operator', 'acp:codex', 'implement', '[]', 'defaults', 'task',
+                 'attempt', 1, 2)",
+        "INSERT INTO task_dispatches
+            (dispatch_id, operation_id, parent_task_id, parent_attempt_id, child_task_id,
+             child_attempt_id, tool_name, purpose, engine_id, session_id, fencing_token,
+             parent_seq, created_at)
+         VALUES (NULL, 'op', 'task', 'attempt', 'child', 'child-attempt', 'sys_session_send',
+                 'implement', 'acp:codex', 'session-attempt', 1, 1, 1)",
+    ] {
+        let error = sqlx::query(sql)
+            .execute(&pool)
+            .await
+            .expect_err("a NULL identity must be rejected");
+        assert!(is_not_null_violation(&error), "{sql}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn wait_resolution_key_admits_one_final_resolution_per_parent_attempt() {
     let (pool, _temp) = pool().await;
     insert_top_level(&pool, "parent", waiting_children().as_str()).await;
+    insert_top_level(&pool, "stranger", "running").await;
     insert_child(&pool, "child", "parent", "codex", "implement", "completed")
         .await
         .expect("child");
-    seed_attempt(&pool, "parent", "attempt-1").await;
-    seed_attempt(&pool, "parent", "attempt-2").await;
+    insert_child(
+        &pool,
+        "other-child",
+        "stranger",
+        "codex",
+        "implement",
+        "completed",
+    )
+    .await
+    .expect("child of another parent");
+    seed_attempt(&pool, "parent", "attempt-1", None).await;
+    seed_attempt(&pool, "parent", "attempt-2", None).await;
+    seed_attempt(&pool, "stranger", "stranger-attempt", None).await;
 
     sqlx::query(
         "INSERT INTO child_waits (parent_task_id, parent_attempt_id, entered_at, deadline_at)
@@ -584,51 +1100,82 @@ async fn wait_resolution_key_admits_one_resolution_per_parent_attempt() {
     .expect_err("a parent has at most one open wait");
     assert!(is_unique_violation(&second_open), "{second_open}");
 
-    let resolve = "UPDATE child_waits SET resolution = ?, resolved_at = 15,
-                       resolved_by_child_task_id = ?
-                   WHERE parent_task_id = 'parent' AND parent_attempt_id = 'attempt-1'
-                     AND resolution IS NULL";
-    let first = sqlx::query(resolve)
-        .bind("woken")
-        .bind("child")
-        .execute(&pool)
-        .await
-        .expect("first resolution")
-        .rows_affected();
-    let second = sqlx::query(resolve)
-        .bind("timed_out")
-        .bind(None::<String>)
-        .execute(&pool)
-        .await
-        .expect("second resolution is a no-op")
-        .rows_affected();
-    assert_eq!((first, second), (1, 0));
+    sqlx::query(
+        "UPDATE child_waits SET resolution = 'woken', resolved_at = 15,
+             resolved_by_child_task_id = 'child', wake_seq = 3
+         WHERE parent_task_id = 'parent' AND parent_attempt_id = 'attempt-1'
+           AND resolution IS NULL",
+    )
+    .execute(&pool)
+    .await
+    .expect("first resolution");
+    // Even an unconditional writer cannot overwrite a resolved wait.
+    let overwrite = sqlx::query(
+        "UPDATE child_waits SET resolution = 'timed_out', resolved_at = 16,
+             resolved_by_child_task_id = NULL, wake_seq = NULL
+         WHERE parent_task_id = 'parent' AND parent_attempt_id = 'attempt-1'",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("a resolution is final");
+    assert!(
+        raised(&overwrite, "child wait is already resolved"),
+        "{overwrite}"
+    );
 
-    let timeout_by_child = sqlx::query(
+    let malformed = [
+        // An unresolved wait naming a child.
+        "INSERT INTO child_waits
+            (parent_task_id, parent_attempt_id, entered_at, resolved_by_child_task_id)
+         VALUES ('parent', 'attempt-2', 11, 'child')",
+        // A timeout naming a child.
+        "INSERT INTO child_waits
+            (parent_task_id, parent_attempt_id, entered_at, resolution, resolved_at,
+             resolved_by_child_task_id, wake_seq)
+         VALUES ('parent', 'attempt-2', 11, 'timed_out', 12, 'child', 4)",
+        // A wake without its watermark.
         "INSERT INTO child_waits
             (parent_task_id, parent_attempt_id, entered_at, resolution, resolved_at,
              resolved_by_child_task_id)
-         VALUES ('parent', 'attempt-2', 11, 'timed_out', 12, 'child')",
-    )
-    .execute(&pool)
-    .await
-    .expect_err("only a wake names the child that triggered it");
-    assert!(is_check_violation(&timeout_by_child), "{timeout_by_child}");
-    let past_deadline = sqlx::query(
+         VALUES ('parent', 'attempt-2', 11, 'woken', 12, 'child')",
+        // A deadline before entry.
         "INSERT INTO child_waits (parent_task_id, parent_attempt_id, entered_at, deadline_at)
          VALUES ('parent', 'attempt-2', 11, 11)",
-    )
-    .execute(&pool)
-    .await
-    .expect_err("a wait deadline lies after entry");
-    assert!(is_check_violation(&past_deadline), "{past_deadline}");
+    ];
+    for sql in malformed {
+        let error = sqlx::query(sql)
+            .execute(&pool)
+            .await
+            .expect_err("malformed wait");
+        assert!(is_check_violation(&error), "{sql}: {error}");
+    }
+
+    let foreign = [
+        // Another Task's Attempt.
+        "INSERT INTO child_waits (parent_task_id, parent_attempt_id, entered_at)
+         VALUES ('parent', 'stranger-attempt', 11)",
+        // A wake by a child of another parent.
+        "INSERT INTO child_waits
+            (parent_task_id, parent_attempt_id, entered_at, resolution, resolved_at,
+             resolved_by_child_task_id, wake_seq)
+         VALUES ('parent', 'attempt-2', 11, 'woken', 12, 'other-child', 4)",
+    ];
+    for sql in foreign {
+        let error = sqlx::query(sql)
+            .execute(&pool)
+            .await
+            .expect_err("a wait is owned by its parent");
+        assert!(is_foreign_key_violation(&error), "{sql}: {error}");
+    }
 }
 
 #[tokio::test]
-async fn inbox_key_and_causal_number_are_unique_per_parent() {
+async fn inbox_key_causal_number_and_consumer_are_scoped_to_the_parent() {
     let (pool, _temp) = pool().await;
     insert_top_level(&pool, "parent-a", "running").await;
     insert_top_level(&pool, "parent-b", "running").await;
+    seed_attempt(&pool, "parent-a", "attempt-a", None).await;
+    seed_attempt(&pool, "parent-b", "attempt-b", None).await;
     let insert = "INSERT INTO outbox
                       (event_id, topic, payload, created_at, parent_task_id, inbox_key, parent_seq)
                   VALUES (?, 'task.child', '{}', 1, ?, ?, ?)";
@@ -636,7 +1183,7 @@ async fn inbox_key_and_causal_number_are_unique_per_parent() {
     sqlx::query(insert)
         .bind("e1")
         .bind("parent-a")
-        .bind("child-terminal:c1:a1")
+        .bind("child:c1:a1:completed")
         .bind(1)
         .execute(&pool)
         .await
@@ -644,7 +1191,7 @@ async fn inbox_key_and_causal_number_are_unique_per_parent() {
     let duplicate_key = sqlx::query(insert)
         .bind("e2")
         .bind("parent-a")
-        .bind("child-terminal:c1:a1")
+        .bind("child:c1:a1:completed")
         .bind(2)
         .execute(&pool)
         .await
@@ -653,7 +1200,7 @@ async fn inbox_key_and_causal_number_are_unique_per_parent() {
     let duplicate_seq = sqlx::query(insert)
         .bind("e3")
         .bind("parent-a")
-        .bind("child-terminal:c2:a1")
+        .bind("child:c2:a1:completed")
         .bind(1)
         .execute(&pool)
         .await
@@ -662,7 +1209,7 @@ async fn inbox_key_and_causal_number_are_unique_per_parent() {
     sqlx::query(insert)
         .bind("e4")
         .bind("parent-b")
-        .bind("child-terminal:c1:a1")
+        .bind("child:c1:a1:completed")
         .bind(1)
         .execute(&pool)
         .await
@@ -677,6 +1224,30 @@ async fn inbox_key_and_causal_number_are_unique_per_parent() {
     .expect_err("an addressed row needs its key and causal number");
     assert!(is_check_violation(&half_addressed), "{half_addressed}");
 
+    let handled_unread = sqlx::query("UPDATE outbox SET handled_at = 3 WHERE event_id = 'e1'")
+        .execute(&pool)
+        .await
+        .expect_err("only a consumed notice can be handled");
+    assert!(is_check_violation(&handled_unread), "{handled_unread}");
+    let foreign_reader = sqlx::query(
+        "UPDATE outbox SET consumed_seq = 2, consumed_attempt_id = 'attempt-b'
+         WHERE event_id = 'e1'",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("another Task's Attempt cannot consume this inbox");
+    assert!(
+        raised(&foreign_reader, "consumed by an Attempt of another Task"),
+        "{foreign_reader}"
+    );
+    sqlx::query(
+        "UPDATE outbox SET consumed_seq = 2, consumed_attempt_id = 'attempt-a', handled_at = 3
+         WHERE event_id = 'e1'",
+    )
+    .execute(&pool)
+    .await
+    .expect("the parent's own Attempt consumes and handles the notice");
+
     for event_id in ["plain-1", "plain-2"] {
         sqlx::query(
             "INSERT INTO outbox (event_id, topic, payload, created_at)
@@ -690,10 +1261,11 @@ async fn inbox_key_and_causal_number_are_unique_per_parent() {
 }
 
 #[tokio::test]
-async fn dispatch_quota_cap_is_enforced_by_storage() {
+async fn dispatch_quota_cap_and_owner_are_enforced_by_storage() {
     let (pool, _temp) = pool().await;
     insert_top_level(&pool, "parent", "running").await;
-    seed_attempt(&pool, "parent", "attempt-1").await;
+    insert_top_level(&pool, "stranger", "running").await;
+    seed_attempt(&pool, "parent", "attempt-1", None).await;
     sqlx::query(
         "INSERT INTO dispatch_quotas
             (parent_attempt_id, parent_task_id, max_dispatches, used, updated_at)
@@ -710,119 +1282,300 @@ async fn dispatch_quota_cap_is_enforced_by_storage() {
     .await
     .expect_err("a seventh dispatch cannot be committed");
     assert!(is_check_violation(&over_cap), "{over_cap}");
-    let used: i64 = sqlx::query_scalar(
-        "SELECT used FROM dispatch_quotas WHERE parent_attempt_id = 'attempt-1'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("quota row");
-    assert_eq!(used, 6);
-}
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT used FROM dispatch_quotas WHERE parent_attempt_id = 'attempt-1'"
+        )
+        .await,
+        6
+    );
 
-#[tokio::test]
-async fn dispatch_mapping_binds_one_operation_and_a_complete_handle() {
-    let (pool, _temp) = pool().await;
-    insert_top_level(&pool, "parent", "running").await;
-    insert_child(&pool, "child", "parent", "codex", "implement", "queued")
-        .await
-        .expect("child");
-    seed_attempt(&pool, "parent", "parent-attempt").await;
-    seed_attempt(&pool, "child", "child-attempt-1").await;
-    seed_attempt(&pool, "child", "child-attempt-2").await;
-    sqlx::query(
-        "INSERT INTO operations (id, task_id, attempt_id, status, args_hash, created_at, tool_name)
-         VALUES ('op-1', 'parent', 'parent-attempt', 'Executing', 'hash', 1, 'sys_session_send')",
+    seed_attempt(&pool, "parent", "attempt-2", None).await;
+    let wrong_owner = sqlx::query(
+        "INSERT INTO dispatch_quotas
+            (parent_attempt_id, parent_task_id, max_dispatches, used, updated_at)
+         VALUES ('attempt-2', 'stranger', 6, 0, 1)",
     )
     .execute(&pool)
     .await
-    .expect("executing operation");
-    let insert = "INSERT INTO task_dispatches
-        (dispatch_id, operation_id, parent_task_id, parent_attempt_id, child_task_id,
-         child_attempt_id, tool_name, purpose, engine_id, session_id, fencing_token, parent_seq,
-         created_at, worker_pid, worker_start_time, handle_recorded_at)
-        VALUES (?, 'op-1', 'parent', 'parent-attempt', 'child', ?, 'sys_session_send', ?,
-                'acp:codex', 'session', 1, ?, 1, ?, ?, ?)";
+    .expect_err("a quota row belongs to the Attempt's own Task");
+    assert!(is_foreign_key_violation(&wrong_owner), "{wrong_owner}");
+}
 
-    let handle_without_record = sqlx::query(insert)
-        .bind("d0")
-        .bind("child-attempt-1")
-        .bind("implement")
-        .bind(2)
-        .bind(Some(4242_i64))
-        .bind(Some(99_i64))
-        .bind(None::<i64>)
-        .execute(&pool)
-        .await
-        .expect_err("a worker handle is only present once it was written back");
-    assert!(
-        is_check_violation(&handle_without_record),
-        "{handle_without_record}"
-    );
-    let unknown_purpose = sqlx::query(insert)
-        .bind("d0")
-        .bind("child-attempt-1")
-        .bind("narrower-review")
-        .bind(2)
-        .bind(None::<i64>)
-        .bind(None::<i64>)
-        .bind(None::<i64>)
-        .execute(&pool)
-        .await
-        .expect_err("purpose is the flat P0 set");
-    assert!(is_check_violation(&unknown_purpose), "{unknown_purpose}");
+const DISPATCH_INSERT: &str = "INSERT INTO task_dispatches
+    (dispatch_id, operation_id, parent_task_id, parent_attempt_id, child_task_id,
+     child_attempt_id, tool_name, purpose, engine_id, session_id, fencing_token, parent_seq,
+     created_at)
+    VALUES (?, ?, 'parent', ?, ?, ?, 'sys_session_send', ?, 'acp:codex', ?, ?, ?, 1)";
 
-    // Committed before the worker starts: no handle yet, as after a crash in between.
-    sqlx::query(insert)
-        .bind("d1")
-        .bind("child-attempt-1")
-        .bind("implement")
-        .bind(2)
-        .bind(None::<i64>)
-        .bind(None::<i64>)
-        .bind(None::<i64>)
-        .execute(&pool)
+struct Dispatch<'a> {
+    id: &'a str,
+    operation: &'a str,
+    parent_attempt: &'a str,
+    child: &'a str,
+    child_attempt: &'a str,
+    purpose: &'a str,
+    session: &'a str,
+    fencing_token: i64,
+    parent_seq: i64,
+}
+
+async fn insert_dispatch(pool: &SqlitePool, dispatch: &Dispatch<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(DISPATCH_INSERT)
+        .bind(dispatch.id)
+        .bind(dispatch.operation)
+        .bind(dispatch.parent_attempt)
+        .bind(dispatch.child)
+        .bind(dispatch.child_attempt)
+        .bind(dispatch.purpose)
+        .bind(dispatch.session)
+        .bind(dispatch.fencing_token)
+        .bind(dispatch.parent_seq)
+        .execute(pool)
         .await
-        .expect("dispatch mapping before worker start");
-    let second_for_operation = sqlx::query(insert)
-        .bind("d2")
-        .bind("child-attempt-2")
-        .bind("implement")
-        .bind(3)
-        .bind(None::<i64>)
-        .bind(None::<i64>)
-        .bind(None::<i64>)
-        .execute(&pool)
+        .map(|_| ())
+}
+
+async fn dispatch_fixture() -> (SqlitePool, TempDir) {
+    let (pool, temp) = pool().await;
+    insert_top_level(&pool, "parent", "running").await;
+    insert_top_level(&pool, "stranger", "running").await;
+    insert_child(&pool, "child", "parent", "codex", "implement", "queued")
         .await
-        .expect_err("one ledger operation maps to one dispatch");
-    assert!(
-        is_unique_violation(&second_for_operation),
-        "{second_for_operation}"
-    );
+        .expect("child");
+    insert_child(
+        &pool,
+        "foreign-child",
+        "stranger",
+        "codex",
+        "implement",
+        "queued",
+    )
+    .await
+    .expect("child of another parent");
+    seed_attempt(&pool, "parent", "parent-attempt", None).await;
+    seed_attempt(&pool, "stranger", "stranger-attempt", None).await;
+    seed_attempt(&pool, "child", "child-attempt-1", Some(1)).await;
+    seed_attempt(&pool, "child", "child-attempt-2", Some(2)).await;
+    // The parent's governed tool call and the child's own execution operation are distinct rows.
+    seed_operation(
+        &pool,
+        "tool-call",
+        "parent",
+        "parent-attempt",
+        "sys_session_send",
+    )
+    .await;
+    seed_operation(
+        &pool,
+        "child-op-1",
+        "child",
+        "child-attempt-1",
+        "agent_session",
+    )
+    .await;
+    seed_operation(
+        &pool,
+        "child-op-2",
+        "child",
+        "child-attempt-2",
+        "agent_session",
+    )
+    .await;
+    (pool, temp)
+}
+
+fn valid_dispatch() -> Dispatch<'static> {
+    Dispatch {
+        id: "d1",
+        operation: "child-op-1",
+        parent_attempt: "parent-attempt",
+        child: "child",
+        child_attempt: "child-attempt-1",
+        purpose: "implement",
+        session: "session-child-attempt-1",
+        fencing_token: 1,
+        parent_seq: 2,
+    }
+}
+
+#[tokio::test]
+async fn dispatch_mapping_binds_owned_rows_only() {
+    let (pool, _temp) = dispatch_fixture().await;
+
+    let mismatches = [
+        (
+            "the parent's tool-call operation",
+            Dispatch {
+                operation: "tool-call",
+                ..valid_dispatch()
+            },
+        ),
+        (
+            "another Attempt's operation",
+            Dispatch {
+                operation: "child-op-2",
+                ..valid_dispatch()
+            },
+        ),
+        (
+            "another Task's parent Attempt",
+            Dispatch {
+                parent_attempt: "stranger-attempt",
+                ..valid_dispatch()
+            },
+        ),
+        (
+            "a child of another parent",
+            Dispatch {
+                child: "foreign-child",
+                ..valid_dispatch()
+            },
+        ),
+        (
+            "another Attempt's Session",
+            Dispatch {
+                session: "session-child-attempt-2",
+                ..valid_dispatch()
+            },
+        ),
+        (
+            "a stale fencing token",
+            Dispatch {
+                fencing_token: 2,
+                ..valid_dispatch()
+            },
+        ),
+    ];
+    for (case, dispatch) in mismatches {
+        let error = insert_dispatch(&pool, &dispatch)
+            .await
+            .expect_err("a dispatch binds rows it owns");
+        assert!(is_foreign_key_violation(&error), "{case}: {error}");
+    }
+    let narrower = insert_dispatch(
+        &pool,
+        &Dispatch {
+            purpose: "narrower-review",
+            ..valid_dispatch()
+        },
+    )
+    .await
+    .expect_err("purpose is the flat P0 set");
+    assert!(is_check_violation(&narrower), "{narrower}");
+
+    insert_dispatch(&pool, &valid_dispatch())
+        .await
+        .expect("a dispatch bound to the child's own Attempt, Session, fencing and operation");
+    let reused_operation = insert_dispatch(
+        &pool,
+        &Dispatch {
+            id: "d2",
+            child_attempt: "child-attempt-2",
+            session: "session-child-attempt-2",
+            fencing_token: 2,
+            parent_seq: 3,
+            ..valid_dispatch()
+        },
+    )
+    .await
+    .expect_err("one execution operation maps to one dispatch");
+    assert!(is_unique_violation(&reused_operation), "{reused_operation}");
+
+    let rebind =
+        sqlx::query("UPDATE task_dispatches SET purpose = 'review' WHERE dispatch_id = 'd1'")
+            .execute(&pool)
+            .await
+            .expect_err("the binding never changes");
+    assert!(raised(&rebind, "dispatch binding is immutable"), "{rebind}");
+}
+
+#[tokio::test]
+async fn dispatch_handle_is_complete_and_write_once() {
+    let (pool, _temp) = dispatch_fixture().await;
+    insert_dispatch(&pool, &valid_dispatch())
+        .await
+        .expect("dispatch before worker start: no handle yet, as after a crash in between");
+
+    let incomplete: [(&str, &'static str); 6] = [
+        (
+            "timestamp only",
+            "UPDATE task_dispatches SET handle_recorded_at = 5 WHERE dispatch_id = 'd1'",
+        ),
+        (
+            "pid only",
+            "UPDATE task_dispatches SET worker_pid = 4242 WHERE dispatch_id = 'd1'",
+        ),
+        (
+            "start identity only",
+            "UPDATE task_dispatches SET worker_start_identity = 'linux:boot:99'
+             WHERE dispatch_id = 'd1'",
+        ),
+        (
+            "recorded without a start identity",
+            "UPDATE task_dispatches SET worker_pid = 4242, handle_recorded_at = 5
+             WHERE dispatch_id = 'd1'",
+        ),
+        (
+            "recorded with an empty start identity",
+            "UPDATE task_dispatches
+             SET worker_pid = 4242, worker_start_identity = '', handle_recorded_at = 5
+             WHERE dispatch_id = 'd1'",
+        ),
+        (
+            "engine session without a recorded handle",
+            "UPDATE task_dispatches SET engine_session_id = 'acp-session'
+             WHERE dispatch_id = 'd1'",
+        ),
+    ];
+    for (case, sql) in incomplete {
+        let error = sqlx::query(sql)
+            .execute(&pool)
+            .await
+            .expect_err("a recorded handle carries the full local process identity");
+        assert!(is_check_violation(&error), "{case}: {error}");
+    }
 
     sqlx::query(
-        "UPDATE task_dispatches SET worker_pid = 4242, worker_start_time = 99,
-             handle_recorded_at = 5
-         WHERE dispatch_id = 'd1'",
+        "UPDATE task_dispatches
+         SET engine_session_id = 'acp-session', worker_pid = 4242,
+             worker_start_identity = 'linux:boot:99', handle_recorded_at = 5
+         WHERE dispatch_id = 'd1' AND handle_recorded_at IS NULL",
     )
     .execute(&pool)
     .await
     .expect("handle write-back");
+    let again = sqlx::query(
+        "UPDATE task_dispatches SET worker_pid = 4343, worker_start_identity = 'linux:boot:100'
+         WHERE dispatch_id = 'd1'",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("a recorded handle is never rewritten");
+    assert!(
+        raised(&again, "dispatch handle is already recorded"),
+        "{again}"
+    );
 }
 
 #[tokio::test]
 async fn standing_authorization_and_ask_deadline_constraints() {
     let (pool, _temp) = pool().await;
     insert_top_level(&pool, "task", "running").await;
-    seed_attempt(&pool, "task", "attempt").await;
+    insert_top_level(&pool, "stranger", "running").await;
+    seed_attempt(&pool, "task", "attempt", None).await;
+    seed_attempt(&pool, "stranger", "stranger-attempt", None).await;
     let insert = "INSERT INTO standing_authorizations
         (authorization_id, principal, subject_id, purpose, tool_scope, source_ref, task_id,
          attempt_id, issued_at, expires_at)
         VALUES (?, 'operator', 'acp:codex', 'implement', ?, 'agent_defaults.implement', 'task',
-                'attempt', 10, ?)";
+                ?, 10, ?)";
 
     sqlx::query(insert)
         .bind("sa-1")
         .bind(r#"["fs_write","git_commit"]"#)
+        .bind("attempt")
         .bind(20)
         .execute(&pool)
         .await
@@ -835,12 +1588,22 @@ async fn standing_authorization_and_ask_deadline_constraints() {
         let error = sqlx::query(insert)
             .bind(id)
             .bind(scope)
+            .bind("attempt")
             .bind(expires_at)
             .execute(&pool)
             .await
             .expect_err("scope must be a JSON array and the TTL positive");
         assert!(is_check_violation(&error), "{id}: {error}");
     }
+    let foreign = sqlx::query(insert)
+        .bind("sa-5")
+        .bind("[]")
+        .bind("stranger-attempt")
+        .bind(20)
+        .execute(&pool)
+        .await
+        .expect_err("an authorization is bound to an Attempt of its own Task");
+    assert!(is_foreign_key_violation(&foreign), "{foreign}");
 
     let insert_approval = "INSERT INTO approvals
         (id, task_id, attempt_id, status, worktree_head, snapshot_hash, created_at,
