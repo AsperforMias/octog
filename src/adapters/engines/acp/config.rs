@@ -283,12 +283,19 @@ fn engine_id_suffix(engine_id: &str) -> &str {
 /// Resolves `command` to a file the platform can actually launch, without spawning anything.
 ///
 /// A name containing a separator is used as given; a bare name is searched on `PATH`. Either way
-/// the result must be an existing file: an explicit path that names nothing is `None`, not a
-/// candidate that would only fail at `spawn()` (and would make readiness report a launcher that
-/// is not there). On Windows every candidate is also tried with the `PATHEXT` suffixes, because
+/// the result must be an existing file and is returned as an absolute path: an explicit path
+/// that names nothing is `None`, not a candidate that would only fail at `spawn()` (and would
+/// make readiness report a launcher that is not there). On Windows every candidate is also
+/// tried with the `PATHEXT` suffixes, because
 /// `CreateProcessW` appends only `.exe` and npm ships `npx.cmd` — resolving `npx` alone would
 /// report a perfectly installed agent as missing (spec §5.2).
 pub fn resolve_executable(command: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    resolve_executable_in(command, &path)
+}
+
+/// [`resolve_executable`] with the search path given by the caller.
+fn resolve_executable_in(command: &str, search_path: &std::ffi::OsStr) -> Option<PathBuf> {
     let command = command.trim();
     if command.is_empty() {
         return None;
@@ -297,12 +304,23 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
         let named = Path::new(command);
         return launchable(named)
             .into_iter()
-            .find(|candidate| is_launchable(candidate));
+            .find(|candidate| is_launchable(candidate))
+            .map(absolute);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    std::env::split_paths(search_path)
         .flat_map(|dir| launchable(&dir.join(command)))
         .find(|candidate| is_launchable(candidate))
+        .map(absolute)
+}
+
+/// Makes a resolved launcher absolute against the process cwd.
+///
+/// The existence check runs against the octog process cwd, but the child is spawned with
+/// `current_dir(workdir)`: a relative result would then name a different file, or nothing, at
+/// spawn time, after readiness already reported the launcher as present. An explicit relative
+/// path and a relative `PATH` entry are the same hazard.
+fn absolute(candidate: PathBuf) -> PathBuf {
+    std::path::absolute(&candidate).unwrap_or(candidate)
 }
 
 /// Whether `command` spells out a path rather than a bare name to look up on `PATH`.
@@ -606,8 +624,12 @@ mod tests {
         let found = resolve_executable(&relative);
         let _ = std::fs::remove_file(&launcher);
         let found = found.expect("a ./launcher must not be looked up on PATH");
-        // The resolved value keeps the `./` spelling: an explicit path is used as given.
         assert_eq!(found.file_name(), launcher.file_name());
+        // Post-merge review P2: the launcher is checked against the process cwd but spawned
+        // with `current_dir(workdir)`, so a relative result would name a different file (or
+        // nothing) at spawn time. A successful resolution is therefore always absolute.
+        assert!(found.is_absolute(), "{} must be absolute", found.display());
+        assert_eq!(found, std::path::absolute(&launcher).expect("absolute"));
     }
 
     /// npm installs `npx.cmd`, and `CreateProcessW` appends only `.exe`: without the `PATHEXT`
@@ -625,5 +647,112 @@ mod tests {
             candidates.iter().any(|candidate| candidate == &script),
             "the .cmd spelling must be tried: {candidates:?}"
         );
+    }
+
+    /// Post-merge review P2: a relative `PATH` entry is the same hazard as an explicit relative
+    /// path — the file is found from the process cwd and would be spawned from `workdir`.
+    #[test]
+    fn a_relative_path_entry_resolves_to_an_absolute_file() {
+        let bare = format!("octog-probe-rel-path-{}", std::process::id());
+        let file_name = if cfg!(windows) {
+            format!("{bare}.cmd")
+        } else {
+            bare.clone()
+        };
+        // The relative `PATH` entry names the process cwd (the package root under cargo), so
+        // the probe is written there; the search path is passed in because `set_var` is `unsafe`
+        // in edition 2024 and the repository forbids `unsafe`.
+        let named = Path::new(&file_name).to_path_buf();
+        let body = if cfg!(windows) {
+            "@echo off\r\n"
+        } else {
+            "#!/bin/sh\nexit 0\n"
+        };
+        std::fs::write(&named, body).expect("write launcher");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        // `env::set_var` is process-global, so this test is the only one that touches `PATH`.
+        let search_path = std::env::join_paths([PathBuf::from(".")]).expect("join_paths");
+        let found = resolve_executable_in(&bare, &search_path);
+        let found = found.expect("found through the relative PATH entry");
+        assert!(found.is_absolute(), "{} must be absolute", found.display());
+        assert_eq!(found, std::path::absolute(&named).expect("absolute"));
+        let _ = std::fs::remove_file(&named);
+    }
+
+    /// A relative `command` must start the launcher that was checked, not a same-named file
+    /// under `workdir`: the agent's working directory differs from the octog process cwd.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_launcher_starts_from_a_different_workdir() {
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        let launcher = dir.path().join("agent-probe");
+        std::fs::write(&launcher, b"#!/bin/sh\necho started-ok\n").expect("write launcher");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        // Put a same-named decoy in the workdir: without absolutisation the spawn would run it.
+        let workdir = tempfile::TempDir::new().expect("workdir");
+        std::fs::write(
+            workdir.path().join("agent-probe"),
+            b"#!/bin/sh\necho decoy\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            workdir.path().join("agent-probe"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let shown = std::path::absolute(&launcher)
+            .expect("absolute")
+            .display()
+            .to_string();
+        assert!(names_a_path(&shown));
+        let (mut command, _profile) = AcpEngineConfig::new(shown, dir.path())
+            .build_command("acp:probe", workdir.path())
+            .expect("the launcher resolves");
+        let output = command.as_std_mut().output().expect("spawn");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "started-ok");
+    }
+
+    /// Post-merge review P2: on Windows `npx` resolves to `npx.cmd`. Resolution alone is not
+    /// proof that the file can be started, so this spawns a real `.cmd` through `build_command`
+    /// with a cleared environment and a different `workdir`, as production does.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_cmd_launcher_really_spawns() {
+        let dir = tempfile::TempDir::new().expect("temporary directory");
+        let script = dir.path().join("octog-cmd-probe.cmd");
+        std::fs::write(&script, b"@echo off\r\necho cmd-ok %1\r\ncd\r\n").expect("write cmd");
+        let workdir = tempfile::TempDir::new().expect("workdir");
+
+        let resolved = resolve_executable(&script.display().to_string()).expect("resolved");
+        assert!(resolved.is_absolute());
+        let mut config = AcpEngineConfig::new(script.display().to_string(), dir.path());
+        config.args = vec!["with space".to_string()];
+        let (mut command, _profile) = config
+            .build_command("acp:probe", workdir.path())
+            .expect("the launcher resolves");
+        let output = command.as_std_mut().output().expect("spawn .cmd");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout)
+            .replace("\r\n", "\n")
+            .trim()
+            .to_string();
+        let mut lines = stdout.lines();
+        assert_eq!(lines.next(), Some("cmd-ok \"with space\""));
+        let cwd = std::path::absolute(workdir.path())
+            .expect("absolute")
+            .display()
+            .to_string()
+            .trim_end_matches('\\')
+            .to_string();
+        assert_eq!(lines.next(), Some(cwd.as_str()));
     }
 }

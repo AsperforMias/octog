@@ -235,12 +235,19 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 /// decides whether the manifest is accepted. A manifest without a readable `id` claims nothing:
 /// an identity-less manifest must not be able to reserve aliases and quarantine unrelated
 /// plugins.
+///
+/// A manifest the strict YAML parser rejects (a duplicate key, for instance) declares its `id`
+/// no less: that id is still reserved, through [`unambiguous_id`], which reads only a single
+/// top-level `id` that every such line agrees on.
 fn claimed_names(plugin_dir: &str) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(Path::new(plugin_dir).join(MANIFEST_FILE)) else {
         return Vec::new();
     };
-    let Ok(document) = crate::adapters::agent_spec::parse_str(&text, plugin_dir) else {
-        return Vec::new();
+    let document = match crate::adapters::agent_spec::parse_str(&text, plugin_dir) {
+        Ok(document) => document,
+        // The document does not parse, so aliases cannot be read reliably (they may be the very
+        // duplicate key). Only the id is reserved, and only when it is unambiguous.
+        Err(_) => return unambiguous_id(&text).into_iter().collect(),
     };
     let Some(DocumentNode::Scalar(id)) = document.get("id") else {
         return Vec::new();
@@ -260,6 +267,39 @@ fn claimed_names(plugin_dir: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// The single top-level `id` a manifest that failed to parse declares, if every top-level `id`
+/// line names the same non-empty value; otherwise `None`.
+///
+/// Restricted to a line-level `id: <value>` at column zero with a plain or single-quoted value,
+/// so a nested or block-style document never yields a guessed identity. A duplicate key is
+/// exactly the case this serves: a repeated `command` must not let a lower-priority plugin take
+/// the id over. Two different ids are ambiguous and reserve nothing.
+fn unambiguous_id(text: &str) -> Option<String> {
+    let mut claimed: Option<String> = None;
+    for line in text.lines() {
+        let Some(value) = line.strip_prefix("id:") else {
+            continue;
+        };
+        let value = value.trim();
+        let value = match value
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+        {
+            Some(quoted) => quoted,
+            None => value.split('#').next().unwrap_or("").trim(),
+        };
+        if value.is_empty() || value.contains(char::is_whitespace) {
+            return None;
+        }
+        match &claimed {
+            Some(previous) if previous != value => return None,
+            Some(_) => {}
+            None => claimed = Some(value.to_string()),
+        }
+    }
+    claimed
 }
 
 /// Parses and validates one `plugin.yaml` into a descriptor.
