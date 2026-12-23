@@ -197,8 +197,10 @@ pub fn load(discovery: &PluginDiscovery) -> PluginLoad {
             }
         }
     }
+    // `PluginEnablement` is declared highest priority first, so the stable ascending sort
+    // already yields source-priority order (CLI argument, allowlist key, user-level default);
+    // rows of equal priority keep their processing order.
     load.audit.sort_by_key(|row| row.enabled_by);
-    load.audit.reverse();
     load
 }
 

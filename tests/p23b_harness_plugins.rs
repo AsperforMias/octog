@@ -372,3 +372,39 @@ fn enabled_workspace_plugin_still_goes_through_validation() {
     assert_eq!(row(&loaded, &ws).result, PluginLoadResult::Quarantined);
     assert!(row(&loaded, &ws).reason.contains("yolo"));
 }
+
+/// Review: the audit is emitted in source-priority order (CLI argument, allowlist key,
+/// user-level default), matching the order in which load() decided, and stable within one
+/// priority.
+#[test]
+fn audit_rows_are_in_source_priority_order() {
+    let dir = tempfile::TempDir::new().expect("temp");
+    let manifest = |id: &str| {
+        format!("id: acp:{id}\ntransport: acp-stdio\ncommand: {id}\naliases: [\"{id}\"]\n")
+    };
+    let cli = write_plugin(dir.path(), "ws", "cli", &manifest("cli"));
+    let allowed = write_plugin(dir.path(), "ws", "allowed", &manifest("allowed"));
+    let user_a = write_plugin(dir.path(), "user/plugins", "a", &manifest("ua"));
+    let user_b = write_plugin(dir.path(), "user/plugins", "b", &manifest("ub"));
+    let user = dir.path().join("user/plugins");
+    let mut discovery = discovery(Some(&user));
+    discovery.allowlisted.push(allowed.clone());
+    discovery.cli_enabled.push(cli.clone());
+    let loaded = load(&discovery);
+    assert_eq!(loaded.list().len(), 4);
+    let order: Vec<&str> = loaded.audit.iter().map(|r| r.enabled_by.as_str()).collect();
+    assert_eq!(
+        order,
+        vec![
+            "cli-argument",
+            "allowlist-key",
+            "user-level-default",
+            "user-level-default"
+        ]
+    );
+    assert_eq!(loaded.audit[0].source_path, cli.display().to_string());
+    assert_eq!(loaded.audit[1].source_path, allowed.display().to_string());
+    // User-level rows keep directory (sorted) order.
+    assert_eq!(loaded.audit[2].source_path, user_a.display().to_string());
+    assert_eq!(loaded.audit[3].source_path, user_b.display().to_string());
+}
