@@ -297,12 +297,32 @@ pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     if named.components().count() > 1 {
         return launchable(named)
             .into_iter()
-            .find(|candidate| candidate.is_file());
+            .find(|candidate| is_launchable(candidate));
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .flat_map(|dir| launchable(&dir.join(command)))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_launchable(candidate))
+}
+
+/// Whether `candidate` is a regular file the platform can execute.
+///
+/// `is_file()` alone is not enough on Unix: a 0644 file is a file, yet `execve` fails with
+/// `EACCES`, and readiness would report a launcher that cannot start. Any execute bit counts;
+/// whether *this* user is the one allowed is left to the kernel rather than re-derived here.
+#[cfg(unix)]
+fn is_launchable(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    candidate.is_file()
+        && std::fs::metadata(candidate)
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Windows counterpart: a regular file with a launchable extension (already narrowed by
+/// [`launchable`]); the operating system enforces ACLs at `CreateProcessW` time.
+#[cfg(not(unix))]
+fn is_launchable(candidate: &Path) -> bool {
+    candidate.is_file()
 }
 
 /// `path` itself, plus on Windows the `PATHEXT` spellings of the same name.
@@ -492,6 +512,12 @@ mod tests {
 
         let present = dir.path().join("present-agent");
         std::fs::write(&present, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
         assert_eq!(
             resolve_executable(&present.display().to_string()),
             Some(present)
@@ -506,6 +532,27 @@ mod tests {
                 Some(cmd)
             );
         }
+    }
+
+    /// Review P2 (round 4): on Unix a file without any execute bit is not a launcher, however
+    /// present it is; adding a single execute bit makes it one.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_without_an_execute_bit_does_not_resolve() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let launcher = dir.path().join("agent");
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let shown = launcher.display().to_string();
+        assert!(
+            resolve_executable(&shown).is_none(),
+            "a 0644 file cannot be execve'd"
+        );
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_eq!(resolve_executable(&shown), Some(launcher));
     }
 
     /// npm installs `npx.cmd`, and `CreateProcessW` appends only `.exe`: without the `PATHEXT`

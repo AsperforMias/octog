@@ -325,6 +325,12 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let present = dir.path().join("present-agent");
         std::fs::write(&present, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
         let missing = dir.path().join("missing-agent");
         let descriptor = |command: String| HarnessDescriptor {
             id: "acp:pi".to_string(),
@@ -353,5 +359,44 @@ mod tests {
             status(&[descriptor(present.display().to_string())]),
             ReadinessStatus::Ready
         );
+    }
+
+    /// Review P2 (round 4): readiness follows the resolver, so a launcher that exists but has no
+    /// execute bit is `binary-missing`, and becomes `ready` once the bit is set.
+    #[cfg(unix)]
+    #[test]
+    fn readiness_rejects_a_launcher_without_execute_permission() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let launcher = dir.path().join("agent");
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let plugin = HarnessDescriptor {
+            id: "acp:pi".to_string(),
+            aliases: vec!["pi".to_string()],
+            transport: HarnessTransport::AcpStdio,
+            command: launcher.display().to_string(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            capabilities: HarnessCapabilities {
+                system_prompt: None,
+                mcp_injection: false,
+            },
+        };
+        let status = |plugins: &[HarnessDescriptor]| {
+            readiness(plugins)
+                .into_iter()
+                .find(|row| row.key == "pi")
+                .expect("pi row")
+                .status
+        };
+        assert_eq!(
+            status(&[plugin.clone()]),
+            ReadinessStatus::NotReady(ReadinessReason::BinaryMissing)
+        );
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_eq!(status(&[plugin]), ReadinessStatus::Ready);
     }
 }
