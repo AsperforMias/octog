@@ -19,7 +19,9 @@
 //! through `ByteStreams`, which the SDK documents as the supported way to plug in a transport.
 
 pub mod config;
+pub mod descriptor;
 mod events;
+pub mod plugin;
 pub mod preset;
 mod process;
 

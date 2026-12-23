@@ -282,23 +282,59 @@ fn engine_id_suffix(engine_id: &str) -> &str {
 
 /// Resolves `command` to a file the platform can actually launch, without spawning anything.
 ///
-/// A name containing a separator is used as given; a bare name is searched on `PATH`. On Windows
-/// every candidate is also tried with the `PATHEXT` suffixes, because `CreateProcessW` appends
-/// only `.exe` and npm ships `npx.cmd` — resolving `npx` alone would report a perfectly installed
-/// agent as missing (spec §5.2).
-pub(crate) fn resolve_executable(command: &str) -> Option<PathBuf> {
+/// A name containing a separator is used as given; a bare name is searched on `PATH`. Either way
+/// the result must be an existing file: an explicit path that names nothing is `None`, not a
+/// candidate that would only fail at `spawn()` (and would make readiness report a launcher that
+/// is not there). On Windows every candidate is also tried with the `PATHEXT` suffixes, because
+/// `CreateProcessW` appends only `.exe` and npm ships `npx.cmd` — resolving `npx` alone would
+/// report a perfectly installed agent as missing (spec §5.2).
+pub fn resolve_executable(command: &str) -> Option<PathBuf> {
     let command = command.trim();
     if command.is_empty() {
         return None;
     }
-    let named = Path::new(command);
-    if named.components().count() > 1 {
-        return launchable(named).into_iter().next();
+    if names_a_path(command) {
+        let named = Path::new(command);
+        return launchable(named)
+            .into_iter()
+            .find(|candidate| is_launchable(candidate));
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .flat_map(|dir| launchable(&dir.join(command)))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_launchable(candidate))
+}
+
+/// Whether `command` spells out a path rather than a bare name to look up on `PATH`.
+///
+/// The decision is made on the raw string: `Path::components()` normalises a leading `.` away,
+/// so `./agent` would have a single component and be mistaken for a bare `agent` to search on
+/// `PATH` — a launcher that is right there would then report as missing. Any separator
+/// (`/`, `\`, or the platform's) means "use it as given".
+fn names_a_path(command: &str) -> bool {
+    command.chars().any(|character| {
+        character == '/' || character == '\\' || std::path::is_separator(character)
+    })
+}
+
+/// Whether `candidate` is a regular file the platform can execute.
+///
+/// `is_file()` alone is not enough on Unix: a 0644 file is a file, yet `execve` fails with
+/// `EACCES`, and readiness would report a launcher that cannot start. Any execute bit counts;
+/// whether *this* user is the one allowed is left to the kernel rather than re-derived here.
+#[cfg(unix)]
+fn is_launchable(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    candidate.is_file()
+        && std::fs::metadata(candidate)
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Windows counterpart: a regular file with a launchable extension (already narrowed by
+/// [`launchable`]); the operating system enforces ACLs at `CreateProcessW` time.
+#[cfg(not(unix))]
+fn is_launchable(candidate: &Path) -> bool {
+    candidate.is_file()
 }
 
 /// `path` itself, plus on Windows the `PATHEXT` spellings of the same name.
@@ -474,6 +510,104 @@ mod tests {
     #[test]
     fn a_missing_command_does_not_resolve() {
         assert!(resolve_executable("octog-no-such-agent-binary-4c1f").is_none());
+    }
+
+    /// Review P2 (round 3): an explicit path is not taken on trust. A path that names nothing is
+    /// `None` (readiness must not report it), a path that names a file is returned as given, and
+    /// on Windows the `PATHEXT` spellings of an explicit path are honoured too.
+    #[test]
+    fn an_explicit_path_must_name_an_existing_file() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let missing = dir.path().join("missing-agent");
+        assert!(resolve_executable(&missing.display().to_string()).is_none());
+        assert!(resolve_executable("./missing-agent").is_none());
+
+        let present = dir.path().join("present-agent");
+        std::fs::write(&present, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        assert_eq!(
+            resolve_executable(&present.display().to_string()),
+            Some(present)
+        );
+
+        #[cfg(windows)]
+        {
+            let cmd = dir.path().join("npx-like.cmd");
+            std::fs::write(&cmd, b"@echo off\r\n").expect("write cmd");
+            assert_eq!(
+                resolve_executable(&dir.path().join("npx-like").display().to_string()),
+                Some(cmd)
+            );
+        }
+    }
+
+    /// Review P2 (round 4): on Unix a file without any execute bit is not a launcher, however
+    /// present it is; adding a single execute bit makes it one.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_without_an_execute_bit_does_not_resolve() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let launcher = dir.path().join("agent");
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        let shown = launcher.display().to_string();
+        assert!(
+            resolve_executable(&shown).is_none(),
+            "a 0644 file cannot be execve'd"
+        );
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_eq!(resolve_executable(&shown), Some(launcher));
+    }
+
+    /// Review P2 (round 6): the path / bare-name decision is made on the raw spelling. A leading
+    /// `.` is normalised away by `Path::components()`, so `./agent` must not be treated as the
+    /// bare name `agent`.
+    #[test]
+    fn a_dot_slash_command_is_a_path_not_a_bare_name() {
+        for path in [
+            "./agent",
+            ".\\agent",
+            "../agent",
+            "/bin/sh",
+            "dir/agent",
+            "C:\\x\\a",
+        ] {
+            assert!(names_a_path(path), "{path}");
+        }
+        for name in ["agent", "npx", ".hidden", "a.b", "..agent"] {
+            assert!(!names_a_path(name), "{name}");
+        }
+        // A `./` spelling is resolved as given, never searched on PATH. Cargo runs tests with
+        // the package root as cwd and that directory is not on PATH, so a launcher created there
+        // proves the explicit-path branch was taken. The process cwd is not changed (it is
+        // process-global and other tests in this binary depend on it).
+        let exe = format!(
+            "octog-launcher-probe-{}{}",
+            std::process::id(),
+            if cfg!(windows) { ".cmd" } else { "" }
+        );
+        let launcher = std::path::Path::new(&exe).to_path_buf();
+        std::fs::write(&launcher, b"#!/bin/sh\nexit 0\n").expect("write launcher");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        let relative = format!(".{}{exe}", std::path::MAIN_SEPARATOR);
+        let found = resolve_executable(&relative);
+        let _ = std::fs::remove_file(&launcher);
+        let found = found.expect("a ./launcher must not be looked up on PATH");
+        // The resolved value keeps the `./` spelling: an explicit path is used as given.
+        assert_eq!(found.file_name(), launcher.file_name());
     }
 
     /// npm installs `npx.cmd`, and `CreateProcessW` appends only `.exe`: without the `PATHEXT`
